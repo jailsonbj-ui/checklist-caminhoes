@@ -1,0 +1,201 @@
+# Checklist de Caminhões — Brambila
+
+App web de checklist de caminhões com login, banco de dados compartilhado e
+análise automática de divergências.
+
+- **ADM**: cadastra motoristas (com login e senha), placas, faz embarques
+  (motorista ↔ placa) e cria/edita itens do checklist.
+- **Motorista**: entra pelo celular com usuário e senha e cai **direto na aba
+  do checklist** do caminhão embarcado para ele. Checklists de **entrada**,
+  **rotina** e **saída**, item a item (OK / avaria / faltando / N-A), com km,
+  combustível, observações e foto nos itens com problema.
+- **Análise**: cada checklist enviado é salvo e comparado com o anterior da
+  mesma placa (na saída, com a entrada do mesmo embarque). Divergências são
+  classificadas em **crítico / atenção / ok**, com resumo e recomendações
+  para o ADM, que acompanha tudo no painel e no histórico com filtros.
+
+Stack: HTML/CSS/JS puro (sem build) + [Supabase](https://supabase.com)
+(Auth, Postgres com RLS, Storage e Edge Function). Publicável no GitHub
+Pages ou na Vercel, com domínio personalizado.
+
+## Como o login funciona
+
+O motorista digita só **usuário e senha** (ex.: `joao.silva`). Por dentro, o
+Supabase Auth usa o e-mail interno `joao.silva@checklist.local`, criado
+automaticamente quando o ADM cadastra o motorista. Ninguém precisa de
+e-mail de verdade.
+
+Criar usuário exige a `service_role` key do Supabase, que **nunca** pode ir
+para o frontend. Por isso a criação passa pela Edge Function
+`create-driver-user`, que roda no servidor, confere se quem chamou é ADM e
+só então cria o usuário.
+
+## Passo a passo de publicação
+
+> **Sem terminal:** dá para publicar tudo só pelo navegador — Edge Function
+> pelo editor do painel do Supabase e arquivos arrastados para o GitHub.
+> O roteiro clique a clique está em [`ROTEIRO-SIMPLES.md`](ROTEIRO-SIMPLES.md).
+> Os comandos abaixo são a alternativa para quem já usa terminal.
+
+### 1. Criar o projeto no Supabase
+
+1. Crie uma conta em [supabase.com](https://supabase.com) e um projeto novo
+   (plano gratuito atende o começo). Guarde a senha do banco.
+2. No painel do projeto, abra **SQL Editor**, cole todo o conteúdo de
+   [`supabase/schema.sql`](supabase/schema.sql) e clique em **Run**.
+   Isso cria as tabelas, as políticas de segurança (RLS), o bucket de fotos
+   e os 31 itens padrão do checklist.
+3. Em **Authentication → Providers → Email**, desative
+   **"Confirm email"** (os e-mails são internos, ninguém confirma nada).
+4. Crie o usuário ADM: **Authentication → Users → Add user**, com e-mail
+   `admin@checklist.local` (ou `seuusuario@checklist.local`) e uma senha
+   forte, marcando **Auto Confirm User**.
+5. Volte ao **SQL Editor** e rode o comando abaixo trocando nome e usuário
+   (o usuário é a parte antes do `@` do e-mail que você criou):
+
+   ```sql
+   insert into public.profiles (id, role, name, username)
+   select id, 'admin', 'Seu Nome', 'admin'
+   from auth.users where email = 'admin@checklist.local';
+   ```
+
+### 2. Publicar a Edge Function de criação de motoristas
+
+**Pelo painel (sem instalar nada):** no Supabase, abra **Edge Functions →
+Deploy a new function → Via Editor**, nomeie a função exatamente
+`create-driver-user`, apague o código de exemplo, cole todo o conteúdo de
+`supabase/functions/create-driver-user/index.ts` e clique em
+**Deploy function**.
+
+**Ou pela CLI:** instale a [CLI do Supabase](https://supabase.com/docs/guides/cli)
+e rode, na raiz deste projeto:
+
+```bash
+supabase login
+supabase link --project-ref SEU-PROJECT-REF
+supabase functions deploy create-driver-user
+```
+
+O `project-ref` é o código que aparece na URL do painel do Supabase.
+As chaves que a função usa já existem no ambiente dela — nada para
+configurar e nenhuma chave secreta vai para o GitHub.
+
+### 3. Configurar o frontend
+
+Em **Settings → API** do Supabase, copie a **Project URL** e a **anon key**
+e cole no arquivo [`config.js`](config.js):
+
+```js
+window.APP_CONFIG = {
+  SUPABASE_URL: "https://SEU-PROJETO.supabase.co",
+  SUPABASE_ANON_KEY: "eyJ...",
+};
+```
+
+A anon key é pública por design (quem protege os dados são as políticas
+RLS). **Nunca** coloque a `service_role` key aqui nem em qualquer arquivo
+do repositório.
+
+> Enquanto o `config.js` estiver com os valores de exemplo, o app roda em
+> **modo demo**: dá para testar todas as telas, mas os dados ficam salvos
+> só no aparelho. É o modo ideal para conhecer o app antes de publicar.
+
+### 4. Subir para o GitHub
+
+**Pelo navegador (sem instalar nada):** crie o repositório
+`checklist-caminhoes` (público, sem README), clique em **Add file →
+Upload files**, arraste o conteúdo desta pasta e clique em
+**Commit changes**. Depois edite o `config.js` direto no GitHub (ícone de
+lápis) com a Project URL e a anon key do passo 3.
+
+**Ou por linha de comando:**
+
+```bash
+git init
+git add .
+git commit -m "App de checklist de caminhões"
+git branch -M main
+git remote add origin https://github.com/jailsonbj-ui/checklist-caminhoes.git
+git push -u origin main
+```
+
+(Crie antes o repositório `checklist-caminhoes` na sua conta do GitHub,
+sem README, para não dar conflito.)
+
+### 5. Publicar o site (escolha um)
+
+**GitHub Pages** (grátis, direto do repositório):
+Settings → Pages → Source: **Deploy from a branch** → branch `main`,
+pasta `/ (root)` → Save. O endereço fica
+`https://jailsonbj-ui.github.io/checklist-caminhoes/`.
+
+**Vercel** (grátis, deploy automático a cada push):
+[vercel.com](https://vercel.com) → Add New Project → importe o repositório
+→ Deploy (não precisa configurar build: é site estático).
+
+### 6. Domínio personalizado
+
+- **Se a empresa já tem domínio** (ex.: `brambila.com.br`): crie um
+  subdomínio `checklist.brambila.com.br` apontando para a hospedagem.
+  No GitHub Pages: Settings → Pages → Custom domain, e no DNS um registro
+  CNAME `checklist` → `jailsonbj-ui.github.io`. Na Vercel: Project →
+  Settings → Domains → Add, e siga o registro DNS que ela indicar.
+- **Se não tem domínio**: registre um `.com.br` no
+  [Registro.br](https://registro.br) (cerca de R$ 40/ano) e faça o mesmo
+  apontamento.
+
+Depois de publicar, em **Authentication → URL Configuration** do Supabase,
+adicione o endereço final do site em **Site URL**.
+
+### 7. Usar no dia a dia
+
+1. ADM entra com o usuário criado no passo 1.5.
+2. **Motoristas** → cria cada motorista com login e senha; passa para ele.
+3. **Placas** → cadastra os veículos. **Embarques** → vincula motorista e placa.
+4. **Itens** → ajusta a lista do checklist (criar, editar, excluir, marcar
+   crítico e foto obrigatória).
+5. Motorista abre o link no celular, entra e cai direto no checklist.
+   Dica: pedir para ele adicionar o site à tela inicial do celular.
+
+## Estrutura do projeto
+
+```
+index.html                  página única do app
+styles.css                  visual (pensado para celular)
+app.js                      toda a lógica (login, ADM, motorista, análise)
+config.js                   URL e anon key do Supabase (preencher)
+config.example.js           modelo do config
+supabase/schema.sql         tabelas, RLS, bucket de fotos e seed de itens
+supabase/functions/
+  create-driver-user/       Edge Function que cria login de motorista
+```
+
+## Segurança
+
+- Senhas ficam no Supabase Auth (hash), nunca no banco do app nem no código.
+- RLS ligado em todas as tabelas: motorista só enxerga o próprio cadastro,
+  o próprio embarque e os checklists da placa dele; ADM enxerga tudo.
+- A `service_role` key só existe dentro da Edge Function, no servidor.
+- Fotos ficam em bucket privado, acessadas por link temporário assinado.
+
+## Análise e IA generativa
+
+A análise atual é **determinística** (regras claras e auditáveis): item
+crítico faltando/com avaria = alerta crítico; item comum com problema ou
+km menor que o anterior = atenção; item regularizado é apontado como
+melhoria. O resultado fica gravado em `checklists.analysis` (jsonb) com
+resumo, divergências e recomendações.
+
+Para evoluir para IA generativa, o ponto de extensão é: criar uma Edge
+Function `analyze-checklist` que recebe o checklist atual, o de referência
+e as divergências já calculadas, chama o modelo de IA com a chave guardada
+como secret da função (`supabase secrets set`) e grava o texto em
+`analysis.ai_summary`. A análise determinística continua como base, e a IA
+entra como camada de leitura/resumo para o ADM.
+
+## Limitações conhecidas
+
+- Sem internet no pátio, o envio falha (não há fila offline nesta versão).
+- Checklist enviado não é editável pelo motorista (de propósito, vira prova).
+- Recuperação de senha é feita pelo ADM em **Motoristas → Redefinir senha**
+  (os e-mails são internos, não há "esqueci minha senha" por e-mail).
