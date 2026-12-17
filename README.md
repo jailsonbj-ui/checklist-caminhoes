@@ -4,11 +4,18 @@ App web de checklist de caminhões com login, banco de dados compartilhado e
 análise automática de divergências.
 
 - **ADM**: cadastra motoristas (com login e senha), placas, faz embarques
-  (motorista ↔ placa) e cria/edita itens do checklist.
+  (motorista ↔ placa) e cria/edita itens do checklist, **definindo a ordem**
+  (setas ↑ ↓ ou arrastar) e **como o motorista responde cada item**:
+  confirmação (OK / avaria / faltando / N-A), **quantidade** (com quantidade
+  ideal opcional), **data** de validade (com alerta de vencimento, padrão
+  30 dias), **aptidão** (apto / inapto) ou **só foto** (sem pergunta).
+  Cada item também tem modo de foto: sem foto, opcional, obrigatória sempre
+  ou obrigatória em problema.
 - **Motorista**: entra pelo celular com usuário e senha e cai **direto na aba
   do checklist** do caminhão embarcado para ele. Checklists de **entrada**,
-  **rotina** e **saída**, item a item (OK / avaria / faltando / N-A), com km,
-  combustível, observações e foto nos itens com problema.
+  **rotina** e **saída**, seguindo a ordem definida pelo ADM, com indicador
+  de progresso (item X de Y), km, combustível e observações. Foto
+  obrigatória, quantidade e data são validados antes do envio.
 - **Análise**: cada checklist enviado é salvo e comparado com o anterior da
   mesma placa (na saída, com a entrada do mesmo embarque). Divergências são
   classificadas em **crítico / atenção / ok**, com resumo e recomendações
@@ -30,7 +37,80 @@ para o frontend. Por isso a criação passa pela Edge Function
 `create-driver-user`, que roda no servidor, confere se quem chamou é ADM e
 só então cria o usuário.
 
-## Passo a passo de publicação
+## Atualizar da v1 para a v2 (quem já publicou)
+
+A v2 adiciona ordem dos itens e tipos de resposta **sem perder nenhum
+dado**. São dois passos, nesta ordem:
+
+1. **Banco primeiro:** no Supabase, abra **SQL Editor → New query**, cole
+   todo o conteúdo de [`supabase/migration-v2.sql`](supabase/migration-v2.sql)
+   e clique em **Run**. A migração é idempotente (pode rodar de novo sem
+   erro), cria as colunas novas e inclui os GRANTs que faltaram na v1.
+   No resultado aparece a contagem de itens por tipo de resposta.
+2. **Arquivos depois:** no GitHub, abra o repositório
+   `checklist-caminhoes`, clique em **Add file → Upload files** e arraste
+   os arquivos novos por cima dos antigos (`app.js`, `styles.css`,
+   `index.html`, `README.md`, `ROTEIRO-SIMPLES.md` e a pasta `supabase`),
+   confirmando em **Commit changes**. Em 1–2 minutos o GitHub Pages
+   republica o site já na v2.
+
+> ⚠️ **Não arraste o `config.js` do ZIP por cima do seu.** O do ZIP vem
+> com valores de exemplo e apagaria a URL e a chave do seu Supabase,
+> voltando o app para o modo demo. Por isso o ZIP da v2 nem traz
+> `config.js` — o seu, já configurado no GitHub, fica intacto.
+
+Depois de atualizar, entre como ADM, abra **Itens** e ajuste cada item:
+tipo de resposta, quantidade ideal, dias de alerta de vencimento, modo de
+foto e a ordem com as setas ↑ ↓. Os itens existentes continuam como
+"confirmação" até você mudar — nada quebra para os motoristas.
+
+## Atualizar da v2 para a v3 (correção das fotos no relatório)
+
+A v3 corrige o bug em que as fotos enviadas pelo motorista não apareciam
+no relatório ("Sem foto"): faltava a policy de UPDATE de
+`checklist_answers` para o motorista, e o app gravava o caminho da foto
+com um UPDATE que a RLS bloqueava em silêncio. São dois passos, nesta
+ordem:
+
+1. **Banco primeiro:** no Supabase, **SQL Editor → New query**, cole todo
+   o conteúdo de [`supabase/migration-v3.sql`](supabase/migration-v3.sql)
+   e clique em **Run**. Ela cria a policy que faltava e **recupera as
+   fotos já enviadas** que ficaram órfãs no Storage, religando cada uma
+   ao seu item — o relatório antigo passa a mostrar as fotos. No
+   resultado aparece quantas respostas têm foto.
+2. **Arquivos depois:** no GitHub, **Add file → Upload files**, arraste o
+   conteúdo do ZIP por cima e confirme em **Commit changes** (o ZIP da v3
+   também não traz `config.js`, sua conexão fica intacta). Depois abra o
+   app e aperte **Ctrl+F5**.
+
+Na v3 o app também grava o caminho da foto já na criação da resposta
+(sem depender de UPDATE), confere o que o banco gravou e, se alguma foto
+falhar, avisa o motorista na tela quais itens falharam — o checklist é
+salvo mesmo assim. No relatório, as fotos aparecem numa grade
+"Fotos do relatório" com o nome do item embaixo de cada uma; tocar numa
+foto abre ela ampliada.
+
+## Atualizar para a v4 (layout Brambila + fotos no relatório)
+
+A v4 traz o visual com a identidade da Brambila (logo oficial no
+cabeçalho e na tela de login, verde + amarelo da marca, botões maiores
+para uso no pátio, ícone para a tela inicial do celular) **junto** com a
+correção das fotos no relatório da v3 — é uma subida só:
+
+1. **Banco primeiro (se ainda não rodou):** no Supabase, **SQL Editor →
+   New query**, cole todo o conteúdo de
+   [`supabase/migration-v3.sql`](supabase/migration-v3.sql) e clique em
+   **Run**. Se você já rodou na atualização anterior, pode pular — rodar
+   de novo também não dá erro.
+2. **Arquivos depois:** no GitHub, **Add file → Upload files**, arraste o
+   conteúdo do ZIP por cima (incluindo a pasta `assets` com a logo e os
+   ícones, e o `manifest.webmanifest`) e confirme em **Commit changes**.
+   O ZIP não traz `config.js`, sua conexão com o Supabase fica intacta.
+3. Abra o app e aperte **Ctrl+F5**. No celular, vale remover o atalho
+   antigo da tela inicial e adicionar de novo, para pegar o ícone novo
+   com o símbolo da Brambila.
+
+## Passo a passo de publicação (instalação nova)
 
 > **Sem terminal:** dá para publicar tudo só pelo navegador — Edge Function
 > pelo editor do painel do Supabase e arquivos arrastados para o GitHub.
@@ -152,8 +232,10 @@ adicione o endereço final do site em **Site URL**.
 1. ADM entra com o usuário criado no passo 1.5.
 2. **Motoristas** → cria cada motorista com login e senha; passa para ele.
 3. **Placas** → cadastra os veículos. **Embarques** → vincula motorista e placa.
-4. **Itens** → ajusta a lista do checklist (criar, editar, excluir, marcar
-   crítico e foto obrigatória).
+4. **Itens** → ajusta a lista do checklist: criar, editar, excluir, marcar
+   crítico, definir o tipo de resposta de cada item (confirmação,
+   quantidade com ideal, data de validade, apto/inapto ou só foto), o modo
+   de foto e a ordem que o motorista segue (setas ↑ ↓ ou arrastar).
 5. Motorista abre o link no celular, entra e cai direto no checklist.
    Dica: pedir para ele adicionar o site à tela inicial do celular.
 
@@ -161,11 +243,15 @@ adicione o endereço final do site em **Site URL**.
 
 ```
 index.html                  página única do app
-styles.css                  visual (pensado para celular)
+styles.css                  visual Brambila (verde/amarelo, pensado para celular)
 app.js                      toda a lógica (login, ADM, motorista, análise)
+assets/                     logo oficial, símbolo, favicon e ícones (192/512)
+manifest.webmanifest        nome/ícones/cores ao adicionar à tela inicial
 config.js                   URL e anon key do Supabase (preencher)
 config.example.js           modelo do config
-supabase/schema.sql         tabelas, RLS, bucket de fotos e seed de itens
+supabase/schema.sql         tabelas, RLS, bucket de fotos e seed de itens (v2)
+supabase/migration-v2.sql   atualização v1 -> v2 sem perder dados
+supabase/migration-v3.sql   atualização v2 -> v3 (fotos no relatório)
 supabase/functions/
   create-driver-user/       Edge Function que cria login de motorista
 ```
@@ -180,10 +266,14 @@ supabase/functions/
 
 ## Análise e IA generativa
 
-A análise atual é **determinística** (regras claras e auditáveis): item
-crítico faltando/com avaria = alerta crítico; item comum com problema ou
-km menor que o anterior = atenção; item regularizado é apontado como
-melhoria. O resultado fica gravado em `checklists.analysis` (jsonb) com
+A análise atual é **determinística** (regras claras e auditáveis), por tipo
+de item: crítico faltando/com avaria ou **inapto** = alerta crítico;
+**quantidade abaixo do ideal** (ou menor que a do checklist anterior),
+**data vencida** ou **vencendo** dentro do prazo de alerta do item
+(padrão 30 dias) e km menor que o anterior também são apontados, com
+nível conforme o item ser crítico ou não; item regularizado é apontado
+como melhoria. Item só de foto fica registrado para comparação visual no
+histórico. O resultado fica gravado em `checklists.analysis` (jsonb) com
 resumo, divergências e recomendações.
 
 Para evoluir para IA generativa, o ponto de extensão é: criar uma Edge
