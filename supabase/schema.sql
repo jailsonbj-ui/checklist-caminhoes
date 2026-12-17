@@ -1,9 +1,7 @@
 -- ============================================================
--- Checklist de Caminhões — Brambila (v2)
+-- Checklist de Caminhões — Brambila
 -- Rode este arquivo inteiro no SQL Editor do Supabase.
 -- Cria tabelas, RLS, bucket de fotos e seed de itens padrão.
--- Já tem a v1 rodando? NÃO rode este arquivo: use
--- supabase/migration-v2.sql, que atualiza sem perder dados.
 -- ============================================================
 
 create extension if not exists pgcrypto;
@@ -62,16 +60,9 @@ create table if not exists public.checklist_items (
   category text not null default 'Geral',
   critical boolean not null default false,
   types text[] not null default array['entrada','rotina','saida'],
-  -- v2: como o motorista responde a este item
-  response_type text not null default 'confirmacao'
-    check (response_type in ('confirmacao','numero','data','aptidao','foto')),
-  expected_quantity numeric,               -- quantidade ideal (tipo numero)
-  photo_mode text not null default 'opcional'
-    check (photo_mode in ('sem_foto','opcional','obrigatoria','obrigatoria_problema')),
-  expiry_alert_days int not null default 30, -- alerta de vencimento (tipo data)
-  photo_required_on_problem boolean not null default false, -- legado v1, mantido em sincronia
+  photo_required_on_problem boolean not null default false,
   active boolean not null default true,
-  sort_order int not null default 0,       -- ordem que o motorista segue
+  sort_order int not null default 0,
   created_at timestamptz not null default now()
 );
 
@@ -99,25 +90,12 @@ create table if not exists public.checklist_answers (
   item_name text not null,
   category text,
   critical boolean not null default false,
-  -- status: ok/avaria/faltando/na (confirmação), apto/inapto
-  -- (aptidão), registrado (quantidade, data e só-foto)
-  status text not null check (status in ('ok','avaria','faltando','na','apto','inapto','registrado')),
-  -- v2: configuração do item no momento do envio + valor respondido
-  response_type text not null default 'confirmacao'
-    check (response_type in ('confirmacao','numero','data','aptidao','foto')),
-  expected_quantity numeric,
-  expiry_alert_days int,
-  photo_mode text,
-  sort_order int not null default 0,
-  value_number numeric,
-  value_date date,
-  value_text text,
+  status text not null check (status in ('ok','avaria','faltando','na')),
   note text,
   photo_path text,
   created_at timestamptz not null default now()
 );
 create index if not exists answers_checklist_idx on public.checklist_answers(checklist_id);
-create index if not exists answers_checklist_order_idx on public.checklist_answers(checklist_id, sort_order);
 
 -- ---------- Helpers de perfil ----------
 create or replace function public.is_admin()
@@ -232,23 +210,7 @@ drop policy if exists photos_delete on storage.objects;
 create policy photos_delete on storage.objects for delete
   using (bucket_id = 'checklist-photos' and public.is_admin());
 
--- ---------- GRANTs ----------
--- Sem estes grants, projetos novos do Supabase não expõem as
--- tabelas para a API e o app não consegue ler nem o perfil do
--- usuário logado. Quem protege os dados são as políticas RLS.
-grant usage on schema public to anon, authenticated, service_role;
-grant select, insert, update, delete
-  on all tables in schema public to authenticated, service_role;
-grant usage, select
-  on all sequences in schema public to authenticated, service_role;
-alter default privileges in schema public
-  grant select, insert, update, delete on tables to authenticated, service_role;
-alter default privileges in schema public
-  grant usage, select on sequences to authenticated, service_role;
-
 -- ---------- Seed: 31 itens padrão cavalo+carreta ----------
--- Todos nascem como "confirmação"; o ADM muda o tipo de cada um
--- na tela de Itens (quantidade, data, aptidão ou só foto).
 insert into public.checklist_items (name, category, critical, types, photo_required_on_problem, sort_order)
 select * from (values
   ('Documento do veículo (CRLV)','Documentos',true,array['entrada','saida'],false,1),
@@ -284,9 +246,3 @@ select * from (values
   ('Chave reserva','Acessórios',false,array['entrada','saida'],false,31)
 ) as v(name, category, critical, types, photo_required_on_problem, sort_order)
 where not exists (select 1 from public.checklist_items);
-
--- Itens do seed marcados com foto obrigatória em problema:
-update public.checklist_items
-set photo_mode = 'obrigatoria_problema'
-where photo_required_on_problem = true
-  and photo_mode = 'opcional';

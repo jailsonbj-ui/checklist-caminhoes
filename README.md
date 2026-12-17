@@ -4,18 +4,11 @@ App web de checklist de caminhões com login, banco de dados compartilhado e
 análise automática de divergências.
 
 - **ADM**: cadastra motoristas (com login e senha), placas, faz embarques
-  (motorista ↔ placa) e cria/edita itens do checklist, **definindo a ordem**
-  (setas ↑ ↓ ou arrastar) e **como o motorista responde cada item**:
-  confirmação (OK / avaria / faltando / N-A), **quantidade** (com quantidade
-  ideal opcional), **data** de validade (com alerta de vencimento, padrão
-  30 dias), **aptidão** (apto / inapto) ou **só foto** (sem pergunta).
-  Cada item também tem modo de foto: sem foto, opcional, obrigatória sempre
-  ou obrigatória em problema.
+  (motorista ↔ placa) e cria/edita itens do checklist.
 - **Motorista**: entra pelo celular com usuário e senha e cai **direto na aba
   do checklist** do caminhão embarcado para ele. Checklists de **entrada**,
-  **rotina** e **saída**, seguindo a ordem definida pelo ADM, com indicador
-  de progresso (item X de Y), km, combustível e observações. Foto
-  obrigatória, quantidade e data são validados antes do envio.
+  **rotina** e **saída**, item a item (OK / avaria / faltando / N-A), com km,
+  combustível, observações e foto nos itens com problema.
 - **Análise**: cada checklist enviado é salvo e comparado com o anterior da
   mesma placa (na saída, com a entrada do mesmo embarque). Divergências são
   classificadas em **crítico / atenção / ok**, com resumo e recomendações
@@ -37,34 +30,7 @@ para o frontend. Por isso a criação passa pela Edge Function
 `create-driver-user`, que roda no servidor, confere se quem chamou é ADM e
 só então cria o usuário.
 
-## Atualizar da v1 para a v2 (quem já publicou)
-
-A v2 adiciona ordem dos itens e tipos de resposta **sem perder nenhum
-dado**. São dois passos, nesta ordem:
-
-1. **Banco primeiro:** no Supabase, abra **SQL Editor → New query**, cole
-   todo o conteúdo de [`supabase/migration-v2.sql`](supabase/migration-v2.sql)
-   e clique em **Run**. A migração é idempotente (pode rodar de novo sem
-   erro), cria as colunas novas e inclui os GRANTs que faltaram na v1.
-   No resultado aparece a contagem de itens por tipo de resposta.
-2. **Arquivos depois:** no GitHub, abra o repositório
-   `checklist-caminhoes`, clique em **Add file → Upload files** e arraste
-   os arquivos novos por cima dos antigos (`app.js`, `styles.css`,
-   `index.html`, `README.md`, `ROTEIRO-SIMPLES.md` e a pasta `supabase`),
-   confirmando em **Commit changes**. Em 1–2 minutos o GitHub Pages
-   republica o site já na v2.
-
-> ⚠️ **Não arraste o `config.js` do ZIP por cima do seu.** O do ZIP vem
-> com valores de exemplo e apagaria a URL e a chave do seu Supabase,
-> voltando o app para o modo demo. Por isso o ZIP da v2 nem traz
-> `config.js` — o seu, já configurado no GitHub, fica intacto.
-
-Depois de atualizar, entre como ADM, abra **Itens** e ajuste cada item:
-tipo de resposta, quantidade ideal, dias de alerta de vencimento, modo de
-foto e a ordem com as setas ↑ ↓. Os itens existentes continuam como
-"confirmação" até você mudar — nada quebra para os motoristas.
-
-## Passo a passo de publicação (instalação nova)
+## Passo a passo de publicação
 
 > **Sem terminal:** dá para publicar tudo só pelo navegador — Edge Function
 > pelo editor do painel do Supabase e arquivos arrastados para o GitHub.
@@ -186,10 +152,8 @@ adicione o endereço final do site em **Site URL**.
 1. ADM entra com o usuário criado no passo 1.5.
 2. **Motoristas** → cria cada motorista com login e senha; passa para ele.
 3. **Placas** → cadastra os veículos. **Embarques** → vincula motorista e placa.
-4. **Itens** → ajusta a lista do checklist: criar, editar, excluir, marcar
-   crítico, definir o tipo de resposta de cada item (confirmação,
-   quantidade com ideal, data de validade, apto/inapto ou só foto), o modo
-   de foto e a ordem que o motorista segue (setas ↑ ↓ ou arrastar).
+4. **Itens** → ajusta a lista do checklist (criar, editar, excluir, marcar
+   crítico e foto obrigatória).
 5. Motorista abre o link no celular, entra e cai direto no checklist.
    Dica: pedir para ele adicionar o site à tela inicial do celular.
 
@@ -201,8 +165,7 @@ styles.css                  visual (pensado para celular)
 app.js                      toda a lógica (login, ADM, motorista, análise)
 config.js                   URL e anon key do Supabase (preencher)
 config.example.js           modelo do config
-supabase/schema.sql         tabelas, RLS, bucket de fotos e seed de itens (v2)
-supabase/migration-v2.sql   atualização v1 -> v2 sem perder dados
+supabase/schema.sql         tabelas, RLS, bucket de fotos e seed de itens
 supabase/functions/
   create-driver-user/       Edge Function que cria login de motorista
 ```
@@ -217,14 +180,10 @@ supabase/functions/
 
 ## Análise e IA generativa
 
-A análise atual é **determinística** (regras claras e auditáveis), por tipo
-de item: crítico faltando/com avaria ou **inapto** = alerta crítico;
-**quantidade abaixo do ideal** (ou menor que a do checklist anterior),
-**data vencida** ou **vencendo** dentro do prazo de alerta do item
-(padrão 30 dias) e km menor que o anterior também são apontados, com
-nível conforme o item ser crítico ou não; item regularizado é apontado
-como melhoria. Item só de foto fica registrado para comparação visual no
-histórico. O resultado fica gravado em `checklists.analysis` (jsonb) com
+A análise atual é **determinística** (regras claras e auditáveis): item
+crítico faltando/com avaria = alerta crítico; item comum com problema ou
+km menor que o anterior = atenção; item regularizado é apontado como
+melhoria. O resultado fica gravado em `checklists.analysis` (jsonb) com
 resumo, divergências e recomendações.
 
 Para evoluir para IA generativa, o ponto de extensão é: criar uma Edge

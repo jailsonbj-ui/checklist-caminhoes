@@ -65,17 +65,3 @@ ul.divergencias li{margin:.3rem 0}
 .kpi{background:#eef3ee;border-radius:12px;padding:.8rem;text-align:center}
 .kpi .n{font-size:1.5rem;font-weight:800;color:var(--green)}
 .kpi .l{font-size:.78rem;color:var(--muted)}
-
-/* v2: ordem dos itens, tipos de resposta e progresso */
-.item-num{display:inline-flex;align-items:center;justify-content:center;min-width:1.7rem;height:1.7rem;padding:0 .35rem;border-radius:999px;background:#e7efe8;color:var(--green);font-weight:800;font-size:.85rem}
-.btn-move{padding:.45rem .6rem;font-size:1rem;line-height:1}
-.btn-move:disabled{opacity:.35;cursor:default}
-.item-row.dragging{opacity:.45}
-.item-row.drag-over{outline:2px dashed var(--green2);outline-offset:-2px}
-.progress-wrap{margin-top:1rem}
-.progress-label{font-size:.88rem;font-weight:700;color:var(--green);margin-bottom:.35rem}
-.progress-bar{height:12px;background:#e7efe8;border-radius:999px;overflow:hidden}
-.progress-bar>div{height:100%;background:var(--green2);border-radius:999px;transition:width .25s}
-.big-input{font-size:1.25rem;padding:.9rem;font-weight:700}
-.big-btn{padding:1rem .4rem!important;font-size:1.05rem!important}
-.warn-text{margin-top:.5rem;background:#fef3c7;color:#92400e;padding:.6rem .8rem;border-radius:10px;font-size:.92rem;font-weight:600}

@@ -18,41 +18,7 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID() : "id-" + Date.now() 
 const fmtDate = (iso) => iso ? new Date(iso).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
 const emailFor = (username) => username.includes("@") ? username.trim().toLowerCase() : username.trim().toLowerCase() + "@checklist.local";
 const TIPO_LABEL = { entrada: "Entrada", rotina: "Rotina", saida: "Saída" };
-const STATUS_LABEL = { ok: "OK", avaria: "Avaria", faltando: "Faltando", na: "N/A", apto: "Apto", inapto: "Inapto", registrado: "Registrado" };
-// v2: tipo de resposta definido pelo ADM na criação do item.
-const RESPONSE_LABEL = {
-  confirmacao: "Confirmação (OK / avaria / faltando / N-A)",
-  numero: "Quantidade (número)",
-  data: "Data (validade)",
-  aptidao: "Aptidão (apto / inapto)",
-  foto: "Só foto (sem pergunta)",
-};
-const PHOTO_MODE_LABEL = {
-  sem_foto: "Sem foto",
-  opcional: "Foto opcional",
-  obrigatoria: "Foto obrigatória (sempre)",
-  obrigatoria_problema: "Foto obrigatória em problema",
-};
-// Aceita itens da v1 (sem os campos novos) e completa os padrões.
-function normalizeItem(item) {
-  const response_type = RESPONSE_LABEL[item.response_type] ? item.response_type : "confirmacao";
-  let photo_mode = PHOTO_MODE_LABEL[item.photo_mode] ? item.photo_mode : null;
-  if (!photo_mode) photo_mode = item.photo_required_on_problem ? "obrigatoria_problema" : "opcional";
-  if (response_type === "foto") photo_mode = "obrigatoria";
-  return {
-    ...item,
-    response_type,
-    photo_mode,
-    photo_required_on_problem: photo_mode === "obrigatoria_problema",
-    expected_quantity: item.expected_quantity == null || item.expected_quantity === "" ? null : Number(item.expected_quantity),
-    expiry_alert_days: item.expiry_alert_days == null ? 30 : Number(item.expiry_alert_days),
-  };
-}
-const fmtDateOnly = (iso) => {
-  if (!iso) return "—";
-  const [y, m, d] = String(iso).slice(0, 10).split("-");
-  return d ? `${d}/${m}/${y}` : String(iso);
-};
+const STATUS_LABEL = { ok: "OK", avaria: "Avaria", faltando: "Faltando", na: "N/A" };
 
 const SEED_ITEMS = [
   ["Documento do veículo (CRLV)","Documentos",1,["entrada","saida"],0],
@@ -86,21 +52,16 @@ const SEED_ITEMS = [
   ["Placas legíveis e lacres","Documentos",1,["entrada","saida"],1],
   ["Limpeza interna da cabine","Cabine",0,["entrada","saida"],1],
   ["Chave reserva","Acessórios",0,["entrada","saida"],0],
-].map(([name, category, critical, types, photo], i) => normalizeItem({
+].map(([name, category, critical, types, photo], i) => ({
   id: "seed-" + (i + 1), name, category, critical: !!critical, types,
   photo_required_on_problem: !!photo, active: true, sort_order: i + 1,
-  response_type: "confirmacao", expected_quantity: null, expiry_alert_days: 30,
 }));
 
 /* ---------------- Camada de dados ----------------
    Interface única para Supabase e modo demo. */
 const demoDB = {
   load() {
-    try {
-      const db = JSON.parse(localStorage.getItem("checklist-demo")) || null;
-      if (db?.items) db.items = db.items.map(normalizeItem); // migra dados demo da v1
-      return db;
-    } catch { return null; }
+    try { return JSON.parse(localStorage.getItem("checklist-demo")) || null; } catch { return null; }
   },
   save(db) { localStorage.setItem("checklist-demo", JSON.stringify(db)); },
   fresh() {
@@ -170,7 +131,7 @@ const DB = {
     ]);
     for (const r of [drivers, vehicles, assignments, items, checklists]) if (r.error) throw r.error;
     S.drivers = drivers.data; S.vehicles = vehicles.data; S.assignments = assignments.data;
-    S.items = items.data.map(normalizeItem); S.checklists = checklists.data;
+    S.items = items.data; S.checklists = checklists.data;
   },
   async createDriver({ name, username, password, phone }) {
     username = username.trim().toLowerCase();
@@ -239,12 +200,10 @@ const DB = {
     if (error) throw error;
   },
   async saveItem(item) {
-    item = normalizeItem(item);
     if (DEMO) {
       const db = demoDB.load();
-      const existing = item.id && db.items.find((i) => i.id === item.id);
-      if (existing) Object.assign(existing, item);
-      else db.items.push({ ...item, id: uid(), active: true, sort_order: item.sort_order || db.items.length + 1 });
+      if (item.id && db.items.some((i) => i.id === item.id)) Object.assign(db.items.find((i) => i.id === item.id), item);
+      else db.items.push({ ...item, id: uid(), active: true, sort_order: db.items.length + 1 });
       demoDB.save(db); return;
     }
     const payload = { ...item }; delete payload.id; delete payload.created_at;
@@ -252,21 +211,6 @@ const DB = {
       ? await sb.from("checklist_items").update(payload).eq("id", item.id)
       : await sb.from("checklist_items").insert(payload);
     if (error) throw error;
-  },
-  // Salva a nova ordem (ids na sequência desejada), renumerando sort_order 1..n.
-  async reorderItems(orderedIds) {
-    if (DEMO) {
-      const db = demoDB.load();
-      orderedIds.forEach((id, idx) => {
-        const it = db.items.find((i) => i.id === id);
-        if (it) it.sort_order = idx + 1;
-      });
-      demoDB.save(db); return;
-    }
-    const results = await Promise.all(orderedIds.map((id, idx) =>
-      sb.from("checklist_items").update({ sort_order: idx + 1 }).eq("id", id)));
-    const failed = results.find((r) => r.error);
-    if (failed) throw failed.error;
   },
   async deleteItem(id) {
     if (DEMO) {
@@ -276,11 +220,8 @@ const DB = {
     if (error) throw error;
   },
   async getAnswers(checklistId) {
-    if (DEMO) return (demoDB.load()?.answers || [])
-      .filter((a) => a.checklist_id === checklistId)
-      .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
-    const { data, error } = await sb.from("checklist_answers").select("*")
-      .eq("checklist_id", checklistId).order("sort_order");
+    if (DEMO) return (demoDB.load()?.answers || []).filter((a) => a.checklist_id === checklistId);
+    const { data, error } = await sb.from("checklist_answers").select("*").eq("checklist_id", checklistId);
     if (error) throw error;
     return data;
   },
@@ -346,97 +287,31 @@ function analyzeChecklist(current, currentAnswers, reference, referenceAnswers) 
   const divergencias = [];
   const refByName = new Map((referenceAnswers || []).map((a) => [a.item_name, a]));
   let criticos = 0, atencoes = 0;
-  const hoje = current.created_at ? new Date(current.created_at) : new Date();
-  hoje.setHours(0, 0, 0, 0);
-
-  const add = (item, nivel, descricao) => {
-    if (nivel === "critico") criticos++;
-    else if (nivel === "atencao") atencoes++;
-    divergencias.push({ item, nivel, descricao });
-  };
-  const nivelProblema = (ans) => ans.critical ? "critico" : "atencao";
 
   for (const ans of currentAnswers) {
     const ref = refByName.get(ans.item_name);
-    const tipo = ans.response_type || "confirmacao";
-
-    if (tipo === "numero") {
-      const valor = ans.value_number == null ? null : Number(ans.value_number);
-      const ideal = ans.expected_quantity == null ? null : Number(ans.expected_quantity);
-      const refValor = ref?.value_number == null ? null : Number(ref.value_number);
-      if (valor != null && ideal != null && valor < ideal) {
-        add(ans.item_name, nivelProblema(ans),
-          `Quantidade ${valor} abaixo do ideal ${ideal} (faltam ${ideal - valor})` +
-          (refValor != null ? `; no checklist anterior eram ${refValor}.` : "."));
-      } else if (valor != null && refValor != null && valor < refValor) {
-        add(ans.item_name, "atencao",
-          `Quantidade caiu de ${refValor} para ${valor} em relação ao checklist anterior` +
-          (ideal != null ? ` (ideal: ${ideal}).` : "."));
-      } else if (valor != null && ideal != null && valor >= ideal && refValor != null && refValor < ideal) {
-        add(ans.item_name, "ok", `Regularizado: quantidade voltou a ${valor} (ideal: ${ideal}).`);
-      }
-      continue;
-    }
-
-    if (tipo === "data") {
-      if (!ans.value_date) continue;
-      const validade = new Date(String(ans.value_date).slice(0, 10) + "T00:00:00");
-      const dias = Math.round((validade - hoje) / 86400000);
-      const alertaDias = ans.expiry_alert_days == null ? 30 : Number(ans.expiry_alert_days);
-      const refValidade = ref?.value_date ? new Date(String(ref.value_date).slice(0, 10) + "T00:00:00") : null;
-      if (dias < 0) {
-        add(ans.item_name, nivelProblema(ans),
-          `Vencido em ${fmtDateOnly(ans.value_date)} (${Math.abs(dias)} dia(s) atrás).`);
-      } else if (dias <= alertaDias) {
-        add(ans.item_name, "atencao",
-          `Vence em ${fmtDateOnly(ans.value_date)} (em ${dias} dia(s)) — programar renovação.`);
-      } else if (refValidade && refValidade < hoje) {
-        add(ans.item_name, "ok", `Regularizado: nova validade ${fmtDateOnly(ans.value_date)}.`);
-      }
-      continue;
-    }
-
-    if (tipo === "aptidao") {
-      if (ans.status === "inapto") {
-        add(ans.item_name, nivelProblema(ans),
-          ref?.status === "apto"
-            ? "Estava apto no checklist anterior e agora está INAPTO."
-            : ref?.status === "inapto"
-              ? "Continua INAPTO (já estava inapto no anterior)."
-              : `Registrado como INAPTO${ans.critical ? " (item crítico)" : ""}.`);
-      } else if (ans.status === "apto" && ref?.status === "inapto") {
-        add(ans.item_name, "ok", "Regularizado: estava inapto e agora está apto.");
-      }
-      continue;
-    }
-
-    if (tipo === "foto") {
-      // Item só de foto: a foto fica registrada para comparação visual no
-      // histórico. Só vira divergência se, por algum motivo, vier sem foto.
-      if (!ans.photo_path && !ans._photoFile) {
-        add(ans.item_name, nivelProblema(ans), "Item de foto enviado sem foto.");
-      }
-      continue;
-    }
-
-    // confirmacao (comportamento da v1)
     const problema = ans.status === "faltando" || ans.status === "avaria";
     if (problema) {
       const eraOk = !ref || ref.status === "ok" || ref.status === "na";
-      add(ans.item_name, nivelProblema(ans),
-        ref
+      const nivel = ans.critical ? "critico" : "atencao";
+      if (ans.critical) criticos++; else atencoes++;
+      divergencias.push({
+        item: ans.item_name, nivel,
+        descricao: ref
           ? (eraOk
               ? `Estava ${STATUS_LABEL[ref.status]} no checklist anterior e agora está ${STATUS_LABEL[ans.status].toLowerCase()}.`
               : `Continua ${STATUS_LABEL[ans.status].toLowerCase()} (já estava ${STATUS_LABEL[ref.status].toLowerCase()} no anterior).`)
-          : `Registrado como ${STATUS_LABEL[ans.status].toLowerCase()}${ans.critical ? " (item crítico)" : ""}.`);
+          : `Registrado como ${STATUS_LABEL[ans.status].toLowerCase()}${ans.critical ? " (item crítico)" : ""}.`,
+      });
     } else if (ref && (ref.status === "faltando" || ref.status === "avaria") && ans.status === "ok") {
-      add(ans.item_name, "ok", `Regularizado: estava ${STATUS_LABEL[ref.status].toLowerCase()} e agora está OK.`);
+      divergencias.push({ item: ans.item_name, nivel: "ok", descricao: `Regularizado: estava ${STATUS_LABEL[ref.status].toLowerCase()} e agora está OK.` });
     }
   }
 
   if (reference && current.km != null && reference.km != null && Number(current.km) < Number(reference.km)) {
-    add("Quilometragem", "atencao",
-      `Km atual (${current.km}) menor que o do checklist anterior (${reference.km}). Conferir lançamento.`);
+    atencoes++;
+    divergencias.push({ item: "Quilometragem", nivel: "atencao",
+      descricao: `Km atual (${current.km}) menor que o do checklist anterior (${reference.km}). Conferir lançamento.` });
   }
 
   const alert = criticos > 0 ? "critico" : atencoes > 0 ? "atencao" : "ok";
@@ -452,8 +327,6 @@ function analyzeChecklist(current, currentAnswers, reference, referenceAnswers) 
   const recomendacoes = [];
   if (criticos > 0) recomendacoes.push("Não liberar o veículo até repor/reparar os itens críticos e registrar novo checklist.");
   if (current.type === "saida" && criticos > 0) recomendacoes.push("Conferir com o motorista a origem das divergências antes de encerrar o embarque.");
-  if (divergencias.some((d) => /Vence em/.test(d.descricao))) recomendacoes.push("Programar a renovação dos itens vencendo.");
-  if (divergencias.some((d) => /abaixo do ideal/.test(d.descricao))) recomendacoes.push("Repor as quantidades abaixo do ideal.");
   if (atencoes > 0 && criticos === 0) recomendacoes.push("Programar manutenção/reposição dos itens de atenção na próxima parada.");
   if (alert === "ok") recomendacoes.push("Nenhuma ação necessária.");
 
@@ -550,27 +423,11 @@ function bindAnswerDetails() {
         const answers = await DB.getAnswers(id);
         const rows = await Promise.all(answers.map(async (a) => {
           const url = a.photo_path ? await DB.photoUrl(a.photo_path) : null;
-          const tipo = a.response_type || "confirmacao";
-          let badge;
-          if (tipo === "numero") {
-            const abaixo = a.expected_quantity != null && Number(a.value_number) < Number(a.expected_quantity);
-            badge = `<span class="badge ${abaixo ? (a.critical ? "badge-critico" : "badge-atencao") : "badge-ok"}">Qtd: ${esc(a.value_number ?? "—")}${a.expected_quantity != null ? ` / ideal ${esc(a.expected_quantity)}` : ""}</span>`;
-          } else if (tipo === "data") {
-            const dias = a.value_date ? Math.round((new Date(String(a.value_date).slice(0, 10) + "T00:00:00") - new Date(new Date().toDateString())) / 86400000) : null;
-            const alertaDias = a.expiry_alert_days == null ? 30 : Number(a.expiry_alert_days);
-            badge = `<span class="badge ${dias != null && dias < 0 ? (a.critical ? "badge-critico" : "badge-atencao") : dias != null && dias <= alertaDias ? "badge-atencao" : "badge-ok"}">Validade: ${fmtDateOnly(a.value_date)}</span>`;
-          } else if (tipo === "aptidao") {
-            badge = `<span class="badge ${a.status === "apto" ? "badge-ok" : a.critical ? "badge-critico" : "badge-atencao"}">${STATUS_LABEL[a.status] || esc(a.status)}</span>`;
-          } else if (tipo === "foto") {
-            badge = `<span class="badge ${url ? "badge-ok" : "badge-atencao"}">${url ? "📷 Foto registrada" : "Sem foto"}</span>`;
-          } else {
-            badge = `<span class="badge ${a.status === "ok" ? "badge-ok" : a.status === "faltando" ? "badge-critico" : a.status === "avaria" ? "badge-atencao" : "badge-tipo"}">${STATUS_LABEL[a.status] || esc(a.status)}</span>`;
-          }
           return `<div class="list-item"><div class="grow">
-            <span class="title">${a.sort_order ? `<span class="item-num">${a.sort_order}</span> ` : ""}${esc(a.item_name)}</span>${a.critical ? ' <span class="crit">CRÍTICO</span>' : ""}
+            <span class="title">${esc(a.item_name)}</span>${a.critical ? ' <span class="crit">CRÍTICO</span>' : ""}
             ${a.note ? `<div class="muted">${esc(a.note)}</div>` : ""}
             ${url ? `<img class="photo-preview" src="${esc(url)}" alt="Foto do item">` : ""}
-          </div>${badge}</div>`;
+          </div><span class="badge ${a.status === "ok" ? "badge-ok" : a.status === "faltando" ? "badge-critico" : a.status === "avaria" ? "badge-atencao" : "badge-tipo"}">${STATUS_LABEL[a.status]}</span></div>`;
         }));
         box.innerHTML = rows.join("") || "Sem itens.";
       } catch (e) { box.textContent = "Erro ao carregar itens."; }
@@ -787,132 +644,37 @@ function viewEmbarques() {
 }
 
 /* ---------------- ADM: itens ---------------- */
-function itemDetailsLabel(i) {
-  const parts = [esc(i.category), (i.types || []).map((t) => TIPO_LABEL[t]).join(", ")];
-  parts.push(RESPONSE_LABEL[i.response_type].split(" (")[0]);
-  if (i.response_type === "numero" && i.expected_quantity != null) parts.push(`ideal: ${i.expected_quantity}`);
-  if (i.response_type === "data") parts.push(`alerta ${i.expiry_alert_days} dias antes`);
-  if (i.response_type !== "foto") parts.push(PHOTO_MODE_LABEL[i.photo_mode].toLowerCase());
-  return parts.join(" · ");
-}
-
 function viewItens(editing) {
-  const items = S.items.filter((i) => i.active !== false)
-    .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
-  const e = editing ? normalizeItem(editing) : { response_type: "confirmacao", photo_mode: "opcional", expiry_alert_days: 30 };
-  const posAtual = e.id ? items.findIndex((i) => i.id === e.id) + 1 : items.length + 1;
+  const items = S.items.filter((i) => i.active !== false).sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+  const e = editing || {};
   shell(`
     <div class="card"><h2>${e.id ? "Editar item" : "Novo item do checklist"}</h2>
-      <label>Nome do item (como aparece para o motorista)</label>
-      <input id="i-name" value="${esc(e.name || "")}" placeholder="ex.: Cintas de amarração">
+      <label>Nome do item</label><input id="i-name" value="${esc(e.name || "")}" placeholder="ex.: Extintor de incêndio">
       <div class="row">
         <div><label>Categoria</label><input id="i-cat" value="${esc(e.category || "Geral")}"></div>
-        <div><label>Posição na ordem</label>
-          <input id="i-pos" type="number" min="1" max="${items.length + (e.id ? 0 : 1)}" value="${posAtual}">
-          <div class="muted">1 = primeiro item que o motorista vê.</div></div>
+        <div><label>Crítico?</label><select id="i-crit">
+          <option value="0" ${!e.critical ? "selected" : ""}>Não</option>
+          <option value="1" ${e.critical ? "selected" : ""}>Sim — alerta vermelho se faltar</option></select></div>
       </div>
-      <label>Como o motorista responde?</label>
-      <select id="i-response">
-        ${Object.entries(RESPONSE_LABEL).map(([k, v]) =>
-          `<option value="${k}" ${e.response_type === k ? "selected" : ""}>${v}</option>`).join("")}
-      </select>
-      <div id="i-numero-row" ${e.response_type === "numero" ? "" : 'style="display:none"'}>
-        <label>Quantidade ideal / esperada (opcional)</label>
-        <input id="i-expected" type="number" min="0" step="any" inputmode="decimal"
-          value="${e.expected_quantity ?? ""}" placeholder="ex.: 12 — deixe vazio para só registrar">
-        <div class="muted">Se o motorista informar menos que o ideal, a análise aponta a discrepância.</div>
-      </div>
-      <div id="i-data-row" ${e.response_type === "data" ? "" : 'style="display:none"'}>
-        <label>Avisar quantos dias antes do vencimento?</label>
-        <input id="i-alert-days" type="number" min="0" step="1" inputmode="numeric" value="${e.expiry_alert_days ?? 30}">
-        <div class="muted">Data vencida ou vencendo nesse prazo gera alerta para o ADM.</div>
-      </div>
-      <div id="i-photo-row" ${e.response_type === "foto" ? 'style="display:none"' : ""}>
-        <label>Foto neste item</label>
-        <select id="i-photo-mode">
-          ${Object.entries(PHOTO_MODE_LABEL).map(([k, v]) =>
-            `<option value="${k}" ${e.photo_mode === k ? "selected" : ""}>${v}</option>`).join("")}
-        </select>
-      </div>
-      <p class="muted" id="i-foto-note" ${e.response_type === "foto" ? "" : 'style="display:none"'}>
-        Item só de foto: o motorista não responde pergunta nenhuma, só fotografa — e o checklist não envia sem a foto.</p>
-      <label>Crítico?</label>
-      <select id="i-crit">
-        <option value="0" ${!e.critical ? "selected" : ""}>Não</option>
-        <option value="1" ${e.critical ? "selected" : ""}>Sim — alerta vermelho se der problema</option>
-      </select>
       <label>Entra em quais checklists?</label>
       <div class="row">
         ${["entrada", "rotina", "saida"].map((t) => `<label style="font-weight:400"><input type="checkbox" class="i-type" value="${t}" style="width:auto" ${!e.types || e.types.includes(t) ? "checked" : ""}> ${TIPO_LABEL[t]}</label>`).join("")}
       </div>
+      <label style="font-weight:400"><input type="checkbox" id="i-photo" style="width:auto" ${e.photo_required_on_problem ? "checked" : ""}> Foto obrigatória quando houver avaria/falta</label>
       <div style="height:.9rem"></div>
       <div class="row">
         <button class="btn" id="i-save">${e.id ? "Salvar alterações" : "Adicionar item"}</button>
         ${e.id ? '<button class="btn-secondary" id="i-cancel">Cancelar</button>' : ""}
       </div>
     </div>
-    <div class="card"><h2>Itens na ordem do motorista (${items.length})</h2>
-      <p class="muted">Use as setas ↑ ↓ (ou arraste no computador) para mudar a sequência. O motorista segue exatamente esta ordem.</p>
-      ${items.map((i, idx) => `<div class="list-item item-row" draggable="true" data-row="${i.id}">
-        <span class="item-num">${idx + 1}</span>
-        <div class="grow">
-          <span class="title">${esc(i.name)}</span>${i.critical ? ' <span class="crit">CRÍTICO</span>' : ""}
-          <div class="muted">${itemDetailsLabel(i)}</div>
-        </div>
-        <button class="btn-secondary btn-small btn-move" data-up="${i.id}" ${idx === 0 ? "disabled" : ""} aria-label="Subir">↑</button>
-        <button class="btn-secondary btn-small btn-move" data-down="${i.id}" ${idx === items.length - 1 ? "disabled" : ""} aria-label="Descer">↓</button>
-        <button class="btn-secondary btn-small" data-edit="${i.id}">Editar</button>
-        <button class="btn-danger btn-small" data-del="${i.id}">Excluir</button></div>`).join("")}
+    <div class="card"><h2>Itens (${items.length})</h2>
+      ${items.map((i) => `<div class="list-item"><div class="grow">
+        <span class="title">${esc(i.name)}</span>${i.critical ? ' <span class="crit">CRÍTICO</span>' : ""}
+        <div class="muted">${esc(i.category)} · ${(i.types || []).map((t) => TIPO_LABEL[t]).join(", ")}${i.photo_required_on_problem ? " · foto obrigatória em problema" : ""}</div>
+      </div>
+      <button class="btn-secondary btn-small" data-edit="${i.id}">Editar</button>
+      <button class="btn-danger btn-small" data-del="${i.id}">Excluir</button></div>`).join("")}
     </div>`);
-
-  const responseSel = document.getElementById("i-response");
-  responseSel.onchange = () => {
-    const t = responseSel.value;
-    document.getElementById("i-numero-row").style.display = t === "numero" ? "" : "none";
-    document.getElementById("i-data-row").style.display = t === "data" ? "" : "none";
-    document.getElementById("i-photo-row").style.display = t === "foto" ? "none" : "";
-    document.getElementById("i-foto-note").style.display = t === "foto" ? "" : "none";
-  };
-
-  const persistOrder = async (ordered) => {
-    S.error = S.message = null;
-    try {
-      await DB.reorderItems(ordered.map((i) => i.id));
-      S.message = "Ordem dos itens atualizada.";
-      await refresh("itens");
-    } catch (err) { S.error = err.message; render(); }
-  };
-  const move = (id, delta) => {
-    const ordered = [...items];
-    const idx = ordered.findIndex((i) => i.id === id);
-    const alvo = idx + delta;
-    if (idx < 0 || alvo < 0 || alvo >= ordered.length) return;
-    [ordered[idx], ordered[alvo]] = [ordered[alvo], ordered[idx]];
-    persistOrder(ordered);
-  };
-  $app.querySelectorAll("[data-up]").forEach((b) => b.onclick = () => move(b.dataset.up, -1));
-  $app.querySelectorAll("[data-down]").forEach((b) => b.onclick = () => move(b.dataset.down, 1));
-
-  // Arrastar e soltar (computador); no celular, as setas resolvem.
-  let dragId = null;
-  $app.querySelectorAll(".item-row").forEach((row) => {
-    row.addEventListener("dragstart", () => { dragId = row.dataset.row; row.classList.add("dragging"); });
-    row.addEventListener("dragend", () => row.classList.remove("dragging"));
-    row.addEventListener("dragover", (ev) => { ev.preventDefault(); row.classList.add("drag-over"); });
-    row.addEventListener("dragleave", () => row.classList.remove("drag-over"));
-    row.addEventListener("drop", (ev) => {
-      ev.preventDefault(); row.classList.remove("drag-over");
-      if (!dragId || dragId === row.dataset.row) return;
-      const ordered = [...items];
-      const from = ordered.findIndex((i) => i.id === dragId);
-      const to = ordered.findIndex((i) => i.id === row.dataset.row);
-      const [moved] = ordered.splice(from, 1);
-      ordered.splice(to, 0, moved);
-      dragId = null;
-      persistOrder(ordered);
-    });
-  });
-
   document.getElementById("i-save").onclick = async () => {
     S.error = S.message = null;
     try {
@@ -920,39 +682,14 @@ function viewItens(editing) {
       const name = document.getElementById("i-name").value.trim();
       if (!name) throw new Error("Informe o nome do item.");
       if (!types.length) throw new Error("Marque pelo menos um tipo de checklist.");
-      const response_type = responseSel.value;
-      const expectedRaw = document.getElementById("i-expected").value;
-      const expected_quantity = response_type === "numero" && expectedRaw !== "" ? Number(expectedRaw) : null;
-      if (expected_quantity != null && (isNaN(expected_quantity) || expected_quantity < 0))
-        throw new Error("Quantidade ideal inválida.");
-      const expiry_alert_days = response_type === "data"
-        ? Math.max(0, parseInt(document.getElementById("i-alert-days").value, 10) || 0) : 30;
-      const pos = Math.min(Math.max(1, parseInt(document.getElementById("i-pos").value, 10) || items.length + 1),
-        items.length + (e.id ? 0 : 1));
-
       await DB.saveItem({
         id: e.id || null, name,
         category: document.getElementById("i-cat").value.trim() || "Geral",
         critical: document.getElementById("i-crit").value === "1",
-        types, active: true,
-        response_type, expected_quantity, expiry_alert_days,
-        photo_mode: response_type === "foto" ? "obrigatoria" : document.getElementById("i-photo-mode").value,
-        sort_order: e.sort_order || items.length + 1,
+        types, photo_required_on_problem: document.getElementById("i-photo").checked,
+        active: true, sort_order: e.sort_order || items.length + 1,
       });
-
-      // Aplica a posição escolhida reordenando a lista inteira.
-      await DB.loadAll();
-      const ordered = S.items.filter((i) => i.active !== false)
-        .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
-      const savedIdx = e.id
-        ? ordered.findIndex((i) => i.id === e.id)
-        : ordered.reduce((best, i, idx) => (i.name === name ? idx : best), ordered.length - 1);
-      if (savedIdx >= 0 && savedIdx !== pos - 1) {
-        const [moved] = ordered.splice(savedIdx, 1);
-        ordered.splice(pos - 1, 0, moved);
-      }
-      await DB.reorderItems(ordered.map((i) => i.id));
-      S.message = "Item salvo na posição " + pos + ".";
+      S.message = "Item salvo.";
       await refresh("itens");
     } catch (err) { S.error = err.message; render(); }
   };
@@ -963,15 +700,8 @@ function viewItens(editing) {
   $app.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
     if (!confirm("Excluir este item do checklist?")) return;
     S.error = S.message = null;
-    try {
-      await DB.deleteItem(b.dataset.del);
-      await DB.loadAll();
-      const ordered = S.items.filter((i) => i.active !== false)
-        .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
-      await DB.reorderItems(ordered.map((i) => i.id));
-      S.message = "Item excluído.";
-      await refresh("itens");
-    } catch (err) { S.error = err.message; render(); }
+    try { await DB.deleteItem(b.dataset.del); S.message = "Item excluído."; await refresh("itens"); }
+    catch (err) { S.error = err.message; render(); }
   });
 }
 
@@ -1008,41 +738,6 @@ function viewHistorico() {
 }
 
 /* ---------------- Motorista: checklist ---------------- */
-// Um item está "com problema" conforme o tipo (dispara nota/foto obrigatória).
-function itemComProblema(item, ans) {
-  if (!ans) return false;
-  if (item.response_type === "numero")
-    return item.expected_quantity != null && ans.value !== "" && ans.value != null &&
-      Number(ans.value) < Number(item.expected_quantity);
-  if (item.response_type === "data") {
-    if (!ans.value) return false;
-    const dias = Math.round((new Date(ans.value + "T00:00:00") - new Date(new Date().toDateString())) / 86400000);
-    return dias <= (item.expiry_alert_days ?? 30);
-  }
-  if (item.response_type === "aptidao") return ans.status === "inapto";
-  if (item.response_type === "foto") return false;
-  return ans.status === "avaria" || ans.status === "faltando";
-}
-function itemRespondido(item, ans) {
-  if (!ans) return false;
-  if (item.response_type === "numero") return ans.value !== "" && ans.value != null && !isNaN(Number(ans.value));
-  if (item.response_type === "data") return !!ans.value;
-  if (item.response_type === "foto") return !!ans.photoFile;
-  return !!ans.status; // confirmacao e aptidao
-}
-// A foto é exigida agora? (modo do item + estado da resposta)
-function fotoExigida(item, ans) {
-  if (item.response_type === "foto") return true;
-  if (item.photo_mode === "obrigatoria") return true;
-  if (item.photo_mode === "obrigatoria_problema") return itemComProblema(item, ans);
-  return false;
-}
-function mostrarCampoFoto(item, ans) {
-  if (item.photo_mode === "sem_foto" && item.response_type !== "foto") return false;
-  if (item.photo_mode === "obrigatoria_problema") return itemComProblema(item, ans);
-  return true; // opcional, obrigatoria e só-foto: campo sempre visível
-}
-
 function viewChecklist() {
   const assignment = activeAssignmentForDriver(S.profile.driver_id);
   if (!assignment) {
@@ -1060,62 +755,7 @@ function viewChecklist() {
   const items = S.items
     .filter((i) => i.active !== false && (i.types || []).includes(form.type))
     .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
-  const respondidos = items.filter((i) => itemRespondido(i, form.answers[i.id])).length;
-  const pct = items.length ? Math.round((respondidos / items.length) * 100) : 0;
-
-  const fotoField = (item, ans) => mostrarCampoFoto(item, ans) ? `
-    <label>Foto ${fotoExigida(item, ans) ? "(obrigatória)" : "(opcional)"}</label>
-    <input type="file" accept="image/*" capture="environment" data-photo="${item.id}">
-    ${ans.photoName ? `<div class="muted">📷 ${esc(ans.photoName)}</div>` : ""}` : "";
-  const notaField = (item, ans, placeholder) => `
-    <label>Observação ${itemComProblema(item, ans) ? "(descreva o problema)" : "(opcional)"}</label>
-    <input data-note="${item.id}" value="${esc(ans.note || "")}" placeholder="${placeholder}">`;
-
-  const itemBody = (item, ans) => {
-    if (item.response_type === "numero") {
-      const abaixo = itemComProblema(item, ans);
-      return `
-        <label>Quantidade${item.expected_quantity != null ? ` (ideal: ${item.expected_quantity})` : ""}</label>
-        <input class="big-input" type="number" min="0" step="any" inputmode="decimal"
-          data-value="${item.id}" value="${esc(ans.value ?? "")}" placeholder="Digite a quantidade">
-        ${abaixo ? `<div class="warn-text">⚠️ Abaixo do ideal (${item.expected_quantity}). Faltam ${item.expected_quantity - Number(ans.value)}.</div>` : ""}
-        ${notaField(item, ans, "ex.: 2 cintas emprestadas para outro caminhão")}
-        ${fotoField(item, ans)}`;
-    }
-    if (item.response_type === "data") {
-      const vencendo = itemComProblema(item, ans);
-      return `
-        <label>Data de validade</label>
-        <input class="big-input" type="date" data-value="${item.id}" value="${esc(ans.value || "")}">
-        ${vencendo ? `<div class="warn-text">⚠️ Vencida ou vencendo em até ${item.expiry_alert_days ?? 30} dias. O ADM será avisado.</div>` : ""}
-        ${notaField(item, ans, "ex.: validade impressa no lacre")}
-        ${fotoField(item, ans)}`;
-    }
-    if (item.response_type === "aptidao") {
-      return `
-        <div class="status-group" style="grid-template-columns:1fr 1fr">
-          <button data-item="${item.id}" data-status="apto" class="big-btn ${ans.status === "apto" ? "sel-ok" : ""}">✅ Apto</button>
-          <button data-item="${item.id}" data-status="inapto" class="big-btn ${ans.status === "inapto" ? "sel-faltando" : ""}">⛔ Inapto</button>
-        </div>
-        ${ans.status === "inapto" ? notaField(item, ans, "ex.: pneu careca, freio baixo…") : ""}
-        ${fotoField(item, ans)}`;
-    }
-    if (item.response_type === "foto") {
-      return `
-        <p class="muted" style="margin:.4rem 0 0">Tire uma foto deste item. Sem foto, o checklist não envia.</p>
-        ${fotoField(item, ans)}
-        ${notaField(item, ans, "Observação (opcional)")}`;
-    }
-    // confirmacao
-    const problema = itemComProblema(item, ans);
-    return `
-      <div class="status-group">
-        ${["ok", "avaria", "faltando", "na"].map((k) =>
-          `<button data-item="${item.id}" data-status="${k}" class="${ans.status === k ? "sel-" + k : ""}">${STATUS_LABEL[k]}</button>`).join("")}
-      </div>
-      ${problema ? notaField(item, ans, "ex.: faltando, quebrado, vencido…") : ""}
-      ${fotoField(item, ans)}`;
-  };
+  const respondidos = items.filter((i) => form.answers[i.id]?.status).length;
 
   shell(`
     <div class="card">
@@ -1136,64 +776,46 @@ function viewChecklist() {
             `<option value="${o}" ${form.fuel === o ? "selected" : ""}>${o || "Selecione"}</option>`).join("")}
         </select></div>
       </div>
-      <div class="progress-wrap">
-        <div class="progress-label" id="c-progress-label">${respondidos} de ${items.length} itens respondidos</div>
-        <div class="progress-bar"><div id="c-progress-fill" style="width:${pct}%"></div></div>
-      </div>
     </div>
-    ${items.map((item, idx) => {
+    ${items.map((item) => {
       const ans = form.answers[item.id] || {};
+      const problema = ans.status === "avaria" || ans.status === "faltando";
       return `<div class="check-item">
-        <div class="name"><span class="item-num">${idx + 1}</span> ${esc(item.name)}${item.critical ? ' <span class="crit">CRÍTICO</span>' : ""}
-          <span class="muted" style="font-weight:400">· item ${idx + 1} de ${items.length}</span></div>
-        <div class="cat">${esc(item.category)} · ${RESPONSE_LABEL[item.response_type].split(" (")[0]}${item.photo_mode === "obrigatoria" && item.response_type !== "foto" ? " · foto obrigatória" : item.photo_mode === "obrigatoria_problema" ? " · foto obrigatória se houver problema" : ""}</div>
-        ${itemBody(item, ans)}
+        <div class="name">${esc(item.name)}${item.critical ? ' <span class="crit">CRÍTICO</span>' : ""}</div>
+        <div class="cat">${esc(item.category)}${item.photo_required_on_problem ? " · foto obrigatória se houver problema" : ""}</div>
+        <div class="status-group">
+          ${Object.entries(STATUS_LABEL).map(([k, v]) =>
+            `<button data-item="${item.id}" data-status="${k}" class="${ans.status === k ? "sel-" + k : ""}">${v}</button>`).join("")}
+        </div>
+        ${problema ? `
+          <label>Descreva o problema</label>
+          <input data-note="${item.id}" value="${esc(ans.note || "")}" placeholder="ex.: faltando, quebrado, vencido…">
+          <label>Foto ${item.photo_required_on_problem ? "(obrigatória)" : "(opcional)"}</label>
+          <input type="file" accept="image/*" capture="environment" data-photo="${item.id}">
+          ${ans.photoName ? `<div class="muted">📷 ${esc(ans.photoName)}</div>` : ""}` : ""}
       </div>`;
     }).join("")}
     <div class="card">
       <label>Observações gerais</label>
       <textarea id="c-notes" placeholder="Algo mais que o ADM precise saber?">${esc(form.notes)}</textarea>
-      <p class="muted" id="c-progress-label-2">${respondidos} de ${items.length} itens respondidos.</p>
+      <p class="muted">${respondidos} de ${items.length} itens respondidos.</p>
       <button class="btn" id="c-send">Enviar checklist de ${TIPO_LABEL[form.type].toLowerCase()}</button>
     </div>`);
-
-  const captureHeader = () => {
-    form.km = document.getElementById("c-km").value;
-    form.fuel = document.getElementById("c-fuel").value;
-    form.notes = document.getElementById("c-notes").value;
-  };
-  const updateProgress = () => {
-    const n = items.filter((i) => itemRespondido(i, form.answers[i.id])).length;
-    const label = `${n} de ${items.length} itens respondidos`;
-    const l1 = document.getElementById("c-progress-label");
-    const l2 = document.getElementById("c-progress-label-2");
-    const fill = document.getElementById("c-progress-fill");
-    if (l1) l1.textContent = label;
-    if (l2) l2.textContent = label + ".";
-    if (fill) fill.style.width = (items.length ? Math.round((n / items.length) * 100) : 0) + "%";
-  };
 
   $app.querySelectorAll("[data-type]").forEach((b) => b.onclick = () => {
     form.type = b.dataset.type; form.answers = {}; render();
   });
   $app.querySelectorAll("[data-status]").forEach((b) => b.onclick = () => {
-    captureHeader();
+    form.km = document.getElementById("c-km").value;
+    form.fuel = document.getElementById("c-fuel").value;
+    form.notes = document.getElementById("c-notes").value;
     form.answers[b.dataset.item] = { ...(form.answers[b.dataset.item] || {}), status: b.dataset.status };
     render();
-  });
-  $app.querySelectorAll("[data-value]").forEach((inp) => {
-    inp.oninput = () => {
-      form.answers[inp.dataset.value] = { ...(form.answers[inp.dataset.value] || {}), value: inp.value };
-      updateProgress();
-    };
-    // Ao sair do campo, re-renderiza para mostrar/ocultar aviso e foto obrigatória.
-    inp.onchange = () => { captureHeader(); render(); };
   });
   $app.querySelectorAll("[data-note]").forEach((inp) => inp.oninput = () => {
     form.answers[inp.dataset.note] = { ...(form.answers[inp.dataset.note] || {}), note: inp.value };
   });
   $app.querySelectorAll("[data-photo]").forEach((inp) => inp.onchange = () => {
-    captureHeader();
     const file = inp.files[0];
     form.answers[inp.dataset.photo] = { ...(form.answers[inp.dataset.photo] || {}), photoFile: file, photoName: file?.name };
     render();
@@ -1207,26 +829,13 @@ async function submitChecklist(assignment, items) {
   form.km = document.getElementById("c-km").value;
   form.fuel = document.getElementById("c-fuel").value;
   form.notes = document.getElementById("c-notes").value;
-  // Garante os valores digitados (número/data) mesmo sem sair do campo.
-  $app.querySelectorAll("[data-value]").forEach((inp) => {
-    form.answers[inp.dataset.value] = { ...(form.answers[inp.dataset.value] || {}), value: inp.value };
-  });
 
-  const faltam = items.filter((i) => !itemRespondido(i, form.answers[i.id]));
-  if (faltam.length) {
-    S.error = `Faltam ${faltam.length} item(ns) sem resposta: ${faltam.slice(0, 3).map((i) => i.name).join("; ")}${faltam.length > 3 ? "…" : ""}`;
-    return render();
-  }
+  const faltam = items.filter((i) => !form.answers[i.id]?.status);
+  if (faltam.length) { S.error = `Faltam ${faltam.length} item(ns) sem resposta.`; return render(); }
   for (const item of items) {
-    const ans = form.answers[item.id] || {};
-    if (item.response_type === "numero" && Number(ans.value) < 0) {
-      S.error = `Quantidade inválida no item "${item.name}".`; return render();
-    }
-    if (fotoExigida(item, ans) && !ans.photoFile) {
-      S.error = item.response_type === "foto"
-        ? `Tire a foto do item "${item.name}" para enviar.`
-        : `Foto obrigatória no item "${item.name}".`;
-      return render();
+    const ans = form.answers[item.id];
+    if ((ans.status === "avaria" || ans.status === "faltando") && item.photo_required_on_problem && !ans.photoFile) {
+      S.error = `Foto obrigatória no item "${item.name}".`; return render();
     }
   }
   if (!form.km) { S.error = "Informe o km atual."; return render(); }
@@ -1248,27 +857,16 @@ async function submitChecklist(assignment, items) {
     const reference = findReference(checklist);
     const referenceAnswers = reference ? await DB.getAnswers(reference.id) : [];
 
-    const answers = items.map((item, idx) => {
-      const ans = form.answers[item.id] || {};
-      const base = {
+    const answers = [];
+    for (const item of items) {
+      const ans = form.answers[item.id];
+      answers.push({
         item_id: DEMO || String(item.id).startsWith("seed-") ? null : item.id,
         item_name: item.name, category: item.category, critical: !!item.critical,
-        response_type: item.response_type,
-        expected_quantity: item.expected_quantity,
-        expiry_alert_days: item.expiry_alert_days,
-        photo_mode: item.photo_mode,
-        sort_order: idx + 1,
-        note: ans.note || null, photo_path: null,
-        value_number: null, value_date: null, value_text: null,
-        status: "registrado",
+        status: ans.status, note: ans.note || null, photo_path: null,
         _photoFile: ans.photoFile || null, _itemId: item.id,
-      };
-      if (item.response_type === "confirmacao" || item.response_type === "aptidao") base.status = ans.status;
-      if (item.response_type === "numero") { base.value_number = Number(ans.value); base.value_text = String(ans.value); }
-      if (item.response_type === "data") { base.value_date = ans.value; base.value_text = fmtDateOnly(ans.value); }
-      if (item.response_type === "foto") base.value_text = "Foto registrada";
-      return base;
-    });
+      });
+    }
     const { alert_level, analysis } = analyzeChecklist(checklist, answers, reference, referenceAnswers);
     checklist.alert_level = alert_level;
     checklist.analysis = analysis;
