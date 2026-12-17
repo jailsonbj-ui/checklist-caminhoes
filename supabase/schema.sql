@@ -1,5 +1,5 @@
 -- ============================================================
--- Checklist de Caminhões — Brambila (v2)
+-- Checklist de Caminhões — Brambila (v6)
 -- Rode este arquivo inteiro no SQL Editor do Supabase.
 -- Cria tabelas, RLS, bucket de fotos e seed de itens padrão.
 -- Já tem a v1 rodando? NÃO rode este arquivo: use
@@ -87,10 +87,12 @@ create table if not exists public.checklists (
   alert_level text check (alert_level in ('critico','atencao','ok')),
   analysis jsonb,
   compared_checklist_id uuid references public.checklists(id) on delete set null,
+  admin_seen_at timestamptz, -- v6: quando o ADM leu o alerta de divergência
   created_at timestamptz not null default now()
 );
 create index if not exists checklists_vehicle_created_idx on public.checklists(vehicle_id, created_at desc);
 create index if not exists checklists_driver_created_idx on public.checklists(driver_id, created_at desc);
+create index if not exists checklists_admin_unread_idx on public.checklists(created_at desc) where admin_seen_at is null;
 
 create table if not exists public.checklist_answers (
   id uuid primary key default gen_random_uuid(),

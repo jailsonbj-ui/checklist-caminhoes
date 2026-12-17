@@ -110,6 +110,43 @@ correção das fotos no relatório da v3 — é uma subida só:
    antigo da tela inicial e adicionar de novo, para pegar o ícone novo
    com o símbolo da Brambila.
 
+## Atualizar para a v6 (alertas ao ADM, relatórios organizados e PDF)
+
+A v6 adiciona três coisas pedidas a partir do uso real:
+
+- **Aviso ao ADM quando há divergência:** aba **Alertas** com contador de
+  não lidos, lista dos checklists com diferença em relação ao anterior
+  (item que piorou, quantidade que caiu, km menor, validade
+  vencendo/vencida, inapto…), destaque para os novos e botão
+  **Marcar todos como lidos** (abrir o relatório também marca como lido).
+  Com o app aberto, o ADM pode tocar em **Ativar avisos neste aparelho**
+  para receber notificação do navegador quando chegar checklist novo com
+  divergência (o app verifica a cada 60 segundos). O motorista **não**
+  recebe esses avisos. **Limite:** com o app fechado não há aviso — isso
+  exigiria notificação push com servidor, que fica para uma próxima etapa.
+- **Relatórios organizados:** a aba **Relatórios** agrupa em subpastas por
+  **placa**, **motorista** ou **mês**, com contadores (inclusive de
+  alertas novos por pasta), **barra de pesquisa** por motorista ou placa
+  (sem precisar de acento) e filtros por tipo, alerta (incluindo
+  "com divergência") e período.
+- **Exportar PDF:** botão **Exportar PDF** em cada relatório, com logo da
+  Brambila, dados do checklist, análise de divergências, tabela de itens
+  na ordem e grade de fotos com o nome do item. Na tela de Relatórios dá
+  para exportar também a **lista filtrada** em PDF. O PDF é gerado pela
+  janela de impressão do navegador — escolha "Salvar como PDF".
+
+Para atualizar, dois passos nesta ordem:
+
+1. **Banco primeiro:** no Supabase, **SQL Editor → New query**, cole todo
+   o conteúdo de [`supabase/migration-v4.sql`](supabase/migration-v4.sql)
+   e clique em **Run**. Ela só adiciona a coluna de leitura dos alertas;
+   os checklists que já existem nascem marcados como lidos, para o
+   contador começar do zero. Pode rodar de novo sem erro.
+2. **Arquivos depois:** no GitHub, **Add file → Upload files**, arraste o
+   conteúdo do ZIP por cima (incluindo a pasta `assets`) e confirme em
+   **Commit changes**. O ZIP não traz `config.js`, sua conexão com o
+   Supabase fica intacta. Depois abra o app e aperte **Ctrl+F5**.
+
 ## Passo a passo de publicação (instalação nova)
 
 > **Sem terminal:** dá para publicar tudo só pelo navegador — Edge Function
@@ -252,6 +289,7 @@ config.example.js           modelo do config
 supabase/schema.sql         tabelas, RLS, bucket de fotos e seed de itens (v2)
 supabase/migration-v2.sql   atualização v1 -> v2 sem perder dados
 supabase/migration-v3.sql   atualização v2 -> v3 (fotos no relatório)
+supabase/migration-v4.sql   atualização v6 (alertas de divergência do ADM)
 supabase/functions/
   create-driver-user/       Edge Function que cria login de motorista
 ```

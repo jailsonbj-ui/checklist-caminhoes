@@ -121,3 +121,18 @@ ul.divergencias li{margin:.3rem 0}
 .big-input{font-size:1.3rem;padding:.95rem;font-weight:800;min-height:60px}
 .big-btn{padding:1.05rem .4rem!important;font-size:1.08rem!important;min-height:62px}
 .warn-text{margin-top:.55rem;background:#fef3c7;color:#92400e;padding:.65rem .85rem;border-radius:12px;font-size:.94rem;font-weight:700;border-left:5px solid var(--yellow)}
+
+/* v6: alertas, pastas de relatórios e ações do cartão */
+.card-unread{border:2px solid var(--yellow);box-shadow:0 2px 12px rgba(245,196,0,.35)}
+.badge-novo{background:var(--yellow);color:var(--green-dark);border:1px solid #d9a800}
+.card-actions{margin-top:.7rem}
+.card-actions .btn-small{width:auto}
+.folder-row{display:flex;align-items:center;gap:.8rem;width:100%;text-align:left;background:#fff;
+  border:1px solid var(--border);border-radius:var(--radius);padding:1rem;margin-bottom:.7rem;
+  box-shadow:var(--shadow);min-height:64px;color:var(--text)}
+.folder-row:active{filter:brightness(.97)}
+.folder-row .grow{flex:1;min-width:0}
+.folder-row .block{display:block;font-weight:400}
+.folder-icon{font-size:1.7rem;line-height:1}
+.folder-arrow{font-size:1.6rem;color:var(--muted);font-weight:900}
+@media(max-width:640px){nav.tabs button{font-size:.76rem;padding:.8rem .1rem}}

@@ -108,13 +108,64 @@ const demoDB = {
   },
 };
 
+/* ---- v6: helpers puros (alertas, busca, agrupamento) ---- */
+const normalizeText = (v) => String(v ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+// Divergência = algo piorou/está com problema (regularização "ok" sozinha não conta).
+function hasDivergence(c) {
+  if (!c) return false;
+  if (c.alert_level === "critico" || c.alert_level === "atencao") return true;
+  return (c.analysis?.divergencias || []).some((d) => d.nivel === "critico" || d.nivel === "atencao");
+}
+const isUnreadAlert = (c) => hasDivergence(c) && !c.admin_seen_at;
+function matchesSearch(c, query, driverNameFn, plateFn) {
+  const q = normalizeText(query);
+  if (!q) return true;
+  return normalizeText(driverNameFn(c.driver_id)).includes(q)
+    || normalizeText(plateFn(c.vehicle_id)).includes(q)
+    || normalizeText(plateFn(c.vehicle_id)).replace(/[^a-z0-9]/g, "").includes(q.replace(/[^a-z0-9]/g, ""));
+}
+function monthKey(c) { return String(c.created_at || "").slice(0, 7); } // AAAA-MM
+function monthLabel(key) {
+  const [y, m] = String(key).split("-");
+  const nomes = ["janeiro","fevereiro","março","abril","maio","junho","julho","agosto","setembro","outubro","novembro","dezembro"];
+  return m ? `${nomes[Number(m) - 1]} de ${y}` : key;
+}
+// Agrupa checklists em "subpastas" por placa, motorista ou mês.
+function groupReports(checklists, groupBy, driverNameFn, plateFn) {
+  const map = new Map();
+  for (const c of checklists) {
+    const key = groupBy === "motorista" ? c.driver_id : groupBy === "mes" ? monthKey(c) : c.vehicle_id;
+    const label = groupBy === "motorista" ? driverNameFn(c.driver_id)
+      : groupBy === "mes" ? monthLabel(key) : plateFn(c.vehicle_id);
+    if (!map.has(key)) map.set(key, { key, label, items: [], unread: 0, divergencias: 0 });
+    const g = map.get(key);
+    g.items.push(c);
+    if (hasDivergence(c)) g.divergencias++;
+    if (isUnreadAlert(c)) g.unread++;
+  }
+  return [...map.values()].sort((a, b) =>
+    groupBy === "mes" ? String(b.key).localeCompare(String(a.key)) : a.label.localeCompare(b.label, "pt-BR"));
+}
+function filterReports(checklists, f, driverNameFn, plateFn) {
+  return checklists.filter((c) =>
+    matchesSearch(c, f.search, driverNameFn, plateFn) &&
+    (!f.type || c.type === f.type) &&
+    (!f.alert || (f.alert === "divergencia" ? hasDivergence(c) : c.alert_level === f.alert)) &&
+    (!f.from || String(c.created_at).slice(0, 10) >= f.from) &&
+    (!f.to || String(c.created_at).slice(0, 10) <= f.to));
+}
+
 let S = {
   profile: null,          // {role, name, username, driver_id}
   tab: null,
   drivers: [], vehicles: [], assignments: [], items: [], checklists: [],
   message: null, error: null,
-  filters: { plate: "", driver: "", type: "", alert: "" },
+  filters: { search: "", type: "", alert: "", from: "", to: "" },
+  reportGroup: "placa",   // placa | motorista | mes
+  reportFolder: null,     // chave da subpasta aberta (null = lista de pastas)
   form: null,             // checklist em preenchimento
+  knownChecklistIds: null, // p/ detectar checklist novo no polling do ADM
+  pollTimer: null,
 };
 
 const DB = {
@@ -352,6 +403,31 @@ const DB = {
     }
     return { saved: data, photoFailures };
   },
+  // v6: leitura dos alertas de divergência (só ADM; coluna admin_seen_at).
+  async markAlertRead(id) {
+    const seenAt = new Date().toISOString();
+    if (DEMO) {
+      const db = demoDB.load();
+      const c = db.checklists.find((x) => x.id === id);
+      if (c) c.admin_seen_at = seenAt;
+      demoDB.save(db); return seenAt;
+    }
+    const { error } = await sb.from("checklists").update({ admin_seen_at: seenAt }).eq("id", id);
+    if (error) throw error;
+    return seenAt;
+  },
+  async markAllAlertsRead(ids) {
+    const seenAt = new Date().toISOString();
+    if (DEMO) {
+      const db = demoDB.load();
+      db.checklists.forEach((c) => { if (ids.includes(c.id)) c.admin_seen_at = seenAt; });
+      demoDB.save(db); return seenAt;
+    }
+    if (!ids.length) return seenAt;
+    const { error } = await sb.from("checklists").update({ admin_seen_at: seenAt }).in("id", ids);
+    if (error) throw error;
+    return seenAt;
+  },
   async updateChecklistAnalysis(id, patch) {
     if (DEMO) {
       const db = demoDB.load();
@@ -515,8 +591,9 @@ const alertBadge = (level) => level
 
 function shell(content) {
   const isAdmin = S.profile.role === "admin";
+  const unread = isAdmin ? S.checklists.filter(isUnreadAlert).length : 0;
   const tabs = isAdmin
-    ? [["painel", "Painel"], ["motoristas", "Motoristas"], ["placas", "Placas"], ["embarques", "Embarques"], ["itens", "Itens"], ["historico", "Histórico"]]
+    ? [["painel", "Painel"], ["alertas", `Alertas${unread ? ` (${unread})` : ""}`], ["motoristas", "Motoristas"], ["placas", "Placas"], ["embarques", "Embarques"], ["itens", "Itens"], ["historico", "Relatórios"]]
     : [["checklist", "Checklist"], ["meu-historico", "Meus envios"]];
   $app.innerHTML = `
     ${DEMO ? '<div class="demo-banner">MODO DEMO — dados salvos só neste aparelho. Configure o Supabase no config.js para valer.</div>' : ""}
@@ -534,7 +611,7 @@ function shell(content) {
       `<button data-tab="${id}" class="${S.tab === id ? "active" : ""}">${label}</button>`).join("")}
     </nav>`;
   document.getElementById("logout").onclick = async (e) => {
-    e.preventDefault(); await DB.logout(); S.profile = null; S.form = null; renderLogin();
+    e.preventDefault(); stopAdminPolling(); await DB.logout(); S.profile = null; S.form = null; renderLogin();
   };
   $app.querySelectorAll("[data-tab]").forEach((b) => b.onclick = () => { S.tab = b.dataset.tab; S.error = S.message = null; render(); });
 }
@@ -542,7 +619,7 @@ function shell(content) {
 function render() {
   if (!S.profile) return renderLogin();
   const views = {
-    painel: viewPainel, motoristas: viewMotoristas, placas: viewPlacas,
+    painel: viewPainel, alertas: viewAlertas, motoristas: viewMotoristas, placas: viewPlacas,
     embarques: viewEmbarques, itens: viewItens, historico: viewHistorico,
     checklist: viewChecklist, "meu-historico": viewMeuHistorico,
   };
@@ -551,17 +628,120 @@ function render() {
 
 async function refresh(tab) {
   try { await DB.loadAll(); } catch (e) { S.error = "Erro ao carregar dados: " + (e.message || e); }
+  if (S.knownChecklistIds === null) S.knownChecklistIds = new Set(S.checklists.map((c) => c.id));
   if (tab) S.tab = tab;
   render();
+  if (S.profile?.role === "admin") startAdminPolling();
+}
+
+/* ---------------- v6: alertas de divergência (só ADM) ---------------- */
+async function markAlertAsRead(id) {
+  const c = S.checklists.find((x) => x.id === id);
+  if (!c || !isUnreadAlert(c)) return;
+  c.admin_seen_at = new Date().toISOString(); // otimista; banco confirma abaixo
+  document.getElementById("card-" + id)?.classList.remove("card-unread");
+  try { c.admin_seen_at = await DB.markAlertRead(id); }
+  catch (e) { /* sem a migration-v4 a coluna não existe: mantém só nesta sessão */ }
+  updateAlertBadge();
+}
+function updateAlertBadge() {
+  const unread = S.checklists.filter(isUnreadAlert).length;
+  const btn = $app.querySelector('[data-tab="alertas"]');
+  if (btn) btn.textContent = `Alertas${unread ? ` (${unread})` : ""}`;
+}
+function notifyAdmin(c) {
+  const divs = (c.analysis?.divergencias || []).filter((d) => d.nivel !== "ok");
+  const titulo = c.alert_level === "critico" ? "🔴 Divergência crítica no checklist" : "🟠 Divergência no checklist";
+  const corpo = `${vehiclePlate(c.vehicle_id)} · ${driverName(c.driver_id)} · ${TIPO_LABEL[c.type]}`
+    + (divs.length ? ` — ${divs[0].item}: ${divs[0].descricao}` : "");
+  if ("Notification" in window && Notification.permission === "granted") {
+    try {
+      const n = new Notification(titulo, { body: corpo, icon: "assets/icon-192.png", tag: "checklist-" + c.id });
+      n.onclick = () => { window.focus(); S.tab = "alertas"; render(); n.close(); };
+    } catch (e) { /* navegador sem suporte: fica o aviso na tela */ }
+  }
+  S.message = `${titulo}: ${corpo}`;
+}
+// Enquanto o ADM estiver logado, verifica a cada 60s se chegou
+// checklist novo com divergência e avisa (tela + notificação).
+// Com o app fechado não há aviso: isso exigiria push com servidor.
+function startAdminPolling() {
+  if (S.pollTimer || S.profile?.role !== "admin") return;
+  S.pollTimer = setInterval(async () => {
+    if (S.profile?.role !== "admin") return stopAdminPolling();
+    try {
+      const known = S.knownChecklistIds || new Set();
+      await DB.loadAll();
+      const novos = S.checklists.filter((c) => !known.has(c.id));
+      S.knownChecklistIds = new Set(S.checklists.map((c) => c.id));
+      const comDivergencia = novos.filter(hasDivergence);
+      if (comDivergencia.length) {
+        comDivergencia.forEach(notifyAdmin);
+        render();
+      } else if (novos.length && ["painel", "alertas", "historico"].includes(S.tab)
+                 && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+        render();
+      } else {
+        updateAlertBadge();
+      }
+    } catch (e) { /* sem rede: tenta de novo no próximo ciclo */ }
+  }, 60000);
+}
+function stopAdminPolling() {
+  if (S.pollTimer) clearInterval(S.pollTimer);
+  S.pollTimer = null;
+  S.knownChecklistIds = null;
+}
+function notificationButtonHtml() {
+  if (!("Notification" in window)) return "";
+  if (Notification.permission === "granted")
+    return `<p class="muted">🔔 Avisos neste aparelho: <strong>ativados</strong>. Você é avisado quando chegar checklist com divergência e o app estiver aberto.</p>`;
+  if (Notification.permission === "denied")
+    return `<p class="muted">🔕 Avisos bloqueados neste aparelho. Para ativar, libere as notificações deste site nas configurações do navegador.</p>`;
+  return `<button class="btn-secondary btn-small" id="enable-notifications">🔔 Ativar avisos neste aparelho</button>
+    <p class="muted">Avisa neste aparelho quando chegar checklist com divergência, enquanto o app estiver aberto.</p>`;
+}
+function bindNotificationButton() {
+  const b = document.getElementById("enable-notifications");
+  if (b) b.onclick = async () => {
+    try { await Notification.requestPermission(); } catch (e) { /* ignora */ }
+    render();
+  };
+}
+
+function viewAlertas() {
+  const alertas = S.checklists.filter(hasDivergence);
+  const naoLidos = alertas.filter(isUnreadAlert);
+  shell(`
+    <div class="card"><h2>🔔 Alertas de divergência</h2>
+      <p class="muted">Checklists com diferença em relação ao anterior (item que piorou, quantidade que caiu,
+      km menor, validade vencendo/vencida, inapto…). Só o ADM vê esta tela.</p>
+      <p><strong>${naoLidos.length}</strong> não lido(s) de ${alertas.length} alerta(s) no total.</p>
+      ${notificationButtonHtml()}
+      ${naoLidos.length ? `<button class="btn-secondary btn-small" id="mark-all-read">Marcar todos como lidos</button>` : ""}
+    </div>
+    ${alertas.map(checklistCard).join("") || '<div class="card muted">Nenhum checklist com divergência até agora. 🎉</div>'}
+  `);
+  bindNotificationButton();
+  const all = document.getElementById("mark-all-read");
+  if (all) all.onclick = async () => {
+    const ids = naoLidos.map((c) => c.id);
+    naoLidos.forEach((c) => { c.admin_seen_at = new Date().toISOString(); });
+    try { await DB.markAllAlertsRead(ids); } catch (e) { /* ver markAlertAsRead */ }
+    S.message = "Todos os alertas marcados como lidos.";
+    render();
+  };
+  bindChecklistCards();
 }
 
 function checklistCard(c) {
   const divs = c.analysis?.divergencias || [];
-  return `<div class="card">
+  const unread = S.profile?.role === "admin" && isUnreadAlert(c);
+  return `<div class="card${unread ? " card-unread" : ""}" id="card-${c.id}">
     <div class="row" style="align-items:center">
       <div class="grow" style="flex:2">
         <strong>${esc(vehiclePlate(c.vehicle_id))}</strong>
-        <span class="badge badge-tipo">${TIPO_LABEL[c.type]}</span> ${alertBadge(c.alert_level)}
+        <span class="badge badge-tipo">${TIPO_LABEL[c.type]}</span> ${alertBadge(c.alert_level)}${unread ? ' <span class="badge badge-novo">NOVO</span>' : ""}
         <div class="muted">${esc(driverName(c.driver_id))} · ${fmtDate(c.created_at)}${c.km != null ? ` · ${esc(c.km)} km` : ""}${c.fuel_level ? ` · combustível: ${esc(c.fuel_level)}` : ""}</div>
       </div>
     </div>
@@ -570,14 +750,24 @@ function checklistCard(c) {
       `<li>${alertBadge(d.nivel)} <strong>${esc(d.item)}</strong> — ${esc(d.descricao)}</li>`).join("")}</ul>` : ""}
     ${c.analysis?.recomendacoes?.length ? `<p class="muted"><strong>Recomendação:</strong> ${esc(c.analysis.recomendacoes.join(" "))}</p>` : ""}
     ${c.notes ? `<p class="muted"><strong>Obs. do motorista:</strong> ${esc(c.notes)}</p>` : ""}
-    <details><summary>📷 Ver itens e fotos do relatório</summary><div id="answers-${c.id}" class="muted">Carregando…</div></details>
+    <div class="row card-actions">
+      <button class="btn-secondary btn-small" data-pdf="${c.id}">⬇ Exportar PDF</button>
+    </div>
+    <details data-checklist="${c.id}"><summary>📷 Ver itens e fotos do relatório</summary><div id="answers-${c.id}" class="muted">Carregando…</div></details>
   </div>`;
+}
+
+function bindChecklistCards() {
+  bindAnswerDetails();
+  $app.querySelectorAll("[data-pdf]").forEach((b) => b.onclick = () => exportChecklistPdf(b.dataset.pdf));
 }
 
 function bindAnswerDetails() {
   $app.querySelectorAll("details").forEach((det) => {
     det.addEventListener("toggle", async () => {
       if (!det.open) return;
+      // ADM abriu o relatório de um alerta: marca como lido.
+      if (S.profile?.role === "admin" && det.dataset.checklist) markAlertAsRead(det.dataset.checklist);
       const box = det.querySelector("[id^='answers-']");
       if (!box || box.dataset.loaded) return;
       box.dataset.loaded = "1";
@@ -714,10 +904,21 @@ function viewPainel() {
         <div class="muted">desde ${fmtDate(a.started_at)}</div></div></div>`).join("")
         : '<p class="muted">Nenhum embarque ativo. Cadastre motoristas e placas e faça o embarque.</p>'}
     </div>
+    ${(() => { const naoLidos = S.checklists.filter(isUnreadAlert); return `
+    <div class="card${naoLidos.length ? " card-unread" : ""}"><h2>🔔 Alertas de divergência</h2>
+      ${naoLidos.length
+        ? `<p><strong>${naoLidos.length} checklist(s) com divergência</strong> aguardando sua leitura.</p>
+           <button class="btn" id="go-alerts">Ver alertas</button>`
+        : '<p class="muted">Nenhum alerta novo. Você é avisado aqui quando um checklist vier com diferença do anterior.</p>'}
+      ${notificationButtonHtml()}
+    </div>`; })()}
     <h2 style="margin:.4rem 0 .8rem">Checklists recentes</h2>
     ${S.checklists.slice(0, 10).map(checklistCard).join("") || '<div class="card muted">Nenhum checklist enviado ainda.</div>'}
   `);
-  bindAnswerDetails();
+  bindNotificationButton();
+  const go = document.getElementById("go-alerts");
+  if (go) go.onclick = () => { S.tab = "alertas"; S.error = S.message = null; render(); };
+  bindChecklistCards();
 }
 
 /* ---------------- ADM: motoristas ---------------- */
@@ -1037,37 +1238,207 @@ function viewItens(editing) {
   });
 }
 
-/* ---------------- ADM: histórico ---------------- */
+/* ---------------- ADM: relatórios (subpastas + busca) ---------------- */
 function viewHistorico() {
   const f = S.filters;
-  const filtered = S.checklists.filter((c) =>
-    (!f.plate || c.vehicle_id === f.plate) &&
-    (!f.driver || c.driver_id === f.driver) &&
-    (!f.type || c.type === f.type) &&
-    (!f.alert || c.alert_level === f.alert));
+  const filtered = filterReports(S.checklists, f, driverName, vehiclePlate);
+  const groups = groupReports(filtered, S.reportGroup, driverName, vehiclePlate);
+  const folder = S.reportFolder != null ? groups.find((g) => String(g.key) === String(S.reportFolder)) : null;
+  const groupBtn = (key, label) =>
+    `<button data-group="${key}" class="${S.reportGroup === key ? "sel-ok" : ""}">${label}</button>`;
   shell(`
-    <div class="card"><h2>Histórico de checklists</h2>
-      <div class="filters">
-        <div><label>Placa</label><select id="f-plate"><option value="">Todas</option>
-          ${S.vehicles.map((v) => `<option value="${v.id}" ${f.plate === v.id ? "selected" : ""}>${esc(v.plate)}</option>`).join("")}</select></div>
-        <div><label>Motorista</label><select id="f-driver"><option value="">Todos</option>
-          ${S.drivers.map((d) => `<option value="${d.id}" ${f.driver === d.id ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></div>
+    <div class="card"><h2>Relatórios</h2>
+      <label>Pesquisar por motorista ou placa</label>
+      <input id="f-search" value="${esc(f.search)}" placeholder="ex.: joao ou AAA1A11" autocapitalize="none">
+      <label>Organizar por</label>
+      <div class="status-group" style="grid-template-columns:repeat(3,1fr)">
+        ${groupBtn("placa", "🚛 Placa")}${groupBtn("motorista", "👤 Motorista")}${groupBtn("mes", "📅 Mês")}
+      </div>
+      <div class="filters" style="margin-top:.6rem">
         <div><label>Tipo</label><select id="f-type"><option value="">Todos</option>
           ${Object.entries(TIPO_LABEL).map(([k, v]) => `<option value="${k}" ${f.type === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
         <div><label>Alerta</label><select id="f-alert"><option value="">Todos</option>
+          <option value="divergencia" ${f.alert === "divergencia" ? "selected" : ""}>Com divergência</option>
           <option value="critico" ${f.alert === "critico" ? "selected" : ""}>Crítico</option>
           <option value="atencao" ${f.alert === "atencao" ? "selected" : ""}>Atenção</option>
           <option value="ok" ${f.alert === "ok" ? "selected" : ""}>OK</option></select></div>
+        <div><label>De</label><input id="f-from" type="date" value="${esc(f.from)}"></div>
+        <div><label>Até</label><input id="f-to" type="date" value="${esc(f.to)}"></div>
       </div>
-      <p class="muted">${filtered.length} checklist(s) encontrado(s).</p>
+      <p class="muted">${filtered.length} relatório(s) encontrado(s)${folder ? ` na pasta <strong>${esc(folder.label)}</strong>` : ""}.</p>
+      <div class="row">
+        <button class="btn-secondary btn-small" id="export-list-pdf">⬇ Exportar lista em PDF</button>
+        ${(f.search || f.type || f.alert || f.from || f.to) ? '<button class="btn-secondary btn-small" id="clear-filters">Limpar filtros</button>' : ""}
+      </div>
     </div>
-    ${filtered.map(checklistCard).join("") || '<div class="card muted">Nada com esses filtros.</div>'}
+    ${folder ? `
+      <button class="btn-secondary btn-small" id="folder-back" style="margin-bottom:.8rem">← Voltar às pastas</button>
+      <h2 style="margin:.2rem 0 .8rem">📁 ${esc(folder.label)} <span class="muted">(${folder.items.length})</span></h2>
+      ${folder.items.map(checklistCard).join("")}
+    ` : `
+      ${groups.length ? groups.map((g) => `
+        <button class="folder-row" data-folder="${esc(g.key)}">
+          <span class="folder-icon">📁</span>
+          <span class="grow"><strong>${esc(g.label)}</strong>
+            <span class="muted block">${g.items.length} relatório(s)${g.divergencias ? ` · ${g.divergencias} com divergência` : ""}</span></span>
+          ${g.unread ? `<span class="badge badge-critico">${g.unread} novo(s)</span>` : ""}
+          <span class="folder-arrow">›</span>
+        </button>`).join("")
+        : '<div class="card muted">Nada com esses filtros.</div>'}
+    `}
   `);
-  for (const [id, key] of [["f-plate", "plate"], ["f-driver", "driver"], ["f-type", "type"], ["f-alert", "alert"]]) {
+  const search = document.getElementById("f-search");
+  search.oninput = () => {
+    S.filters.search = search.value;
+    const pos = search.selectionStart;
+    render();
+    const again = document.getElementById("f-search");
+    if (again) { again.focus(); again.setSelectionRange(pos, pos); }
+  };
+  for (const [id, key] of [["f-type", "type"], ["f-alert", "alert"], ["f-from", "from"], ["f-to", "to"]]) {
     document.getElementById(id).onchange = (e) => { S.filters[key] = e.target.value; render(); };
   }
-  bindAnswerDetails();
+  $app.querySelectorAll("[data-group]").forEach((b) => b.onclick = () => {
+    S.reportGroup = b.dataset.group; S.reportFolder = null; render();
+  });
+  $app.querySelectorAll("[data-folder]").forEach((b) => b.onclick = () => {
+    S.reportFolder = b.dataset.folder; render(); window.scrollTo(0, 0);
+  });
+  const back = document.getElementById("folder-back");
+  if (back) back.onclick = () => { S.reportFolder = null; render(); };
+  const clear = document.getElementById("clear-filters");
+  if (clear) clear.onclick = () => {
+    S.filters = { search: "", type: "", alert: "", from: "", to: "" }; render();
+  };
+  document.getElementById("export-list-pdf").onclick = () =>
+    exportListPdf(folder ? folder.items : filtered, folder ? `Relatórios — ${folder.label}` : "Relatórios de checklist");
+  bindChecklistCards();
 }
+
+/* ---------------- Exportar PDF (janela de impressão) ---------------- */
+const answerValueText = (a) => {
+  const tipo = a.response_type || "confirmacao";
+  if (tipo === "numero") return `Qtd: ${a.value_number ?? "—"}${a.expected_quantity != null ? ` / ideal ${a.expected_quantity}` : ""}`;
+  if (tipo === "data") return `Validade: ${fmtDateOnly(a.value_date)}`;
+  if (tipo === "foto") return a.photo_path ? "Foto registrada" : "Sem foto";
+  return STATUS_LABEL[a.status] || a.status || "—";
+};
+function printWindow(title, bodyHtml) {
+  const win = window.open("", "_blank");
+  if (!win) { S.error = "O navegador bloqueou a janela do PDF. Libere pop-ups deste site e tente de novo."; render(); return null; }
+  const logoUrl = new URL("assets/logo.png", window.location.href).href;
+  win.document.write(`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">
+    <title>${esc(title)}</title>
+    <style>
+      @page { margin: 14mm; }
+      * { box-sizing: border-box; }
+      body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #17251b; margin: 0; font-size: 13px; line-height: 1.45; }
+      .head { display: flex; align-items: center; gap: 14px; border-bottom: 4px solid #f5c400; padding-bottom: 10px; margin-bottom: 14px; }
+      .head img { height: 52px; }
+      .head h1 { font-size: 19px; margin: 0; color: #004d22; }
+      .head .sub { color: #54655a; font-weight: 700; text-transform: uppercase; letter-spacing: .1em; font-size: 11px; }
+      h2 { font-size: 15px; color: #004d22; margin: 18px 0 8px; }
+      .meta { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 6px; }
+      .meta div { background: #f0f7f1; border: 1px solid #cfe3d2; border-radius: 8px; padding: 8px 10px; }
+      .meta .l { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: #54655a; }
+      .meta .v { font-weight: 800; font-size: 14px; }
+      table { width: 100%; border-collapse: collapse; }
+      th, td { border: 1px solid #d9e4da; padding: 6px 8px; text-align: left; vertical-align: top; }
+      th { background: #006b2f; color: #fff; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+      tr:nth-child(even) td { background: #f7faf7; }
+      .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 800; border: 1px solid #ccc; }
+      .b-critico { background: #fee2e2; color: #7f1d1d; } .b-atencao { background: #fef3c7; color: #92400e; }
+      .b-ok { background: #dcfce7; color: #14532d; } .b-tipo { background: #e6f2e8; color: #004d22; }
+      ul.divs { margin: 6px 0; padding-left: 18px; } ul.divs li { margin: 4px 0; }
+      .gallery { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+      .gallery figure { margin: 0; break-inside: avoid; }
+      .gallery img { width: 100%; height: 170px; object-fit: cover; border-radius: 8px; border: 1px solid #d9e4da; }
+      .gallery figcaption { font-size: 11px; font-weight: 700; margin-top: 3px; }
+      .foot { margin-top: 22px; color: #54655a; font-size: 11px; border-top: 1px solid #d9e4da; padding-top: 8px; }
+      tr, .meta div { break-inside: avoid; }
+    </style></head><body>
+    <div class="head"><img src="${logoUrl}" alt="Brambila">
+      <div><h1>${esc(title)}</h1><div class="sub">Checklist de caminhões · Brambila</div></div></div>
+    ${bodyHtml}
+    <div class="foot">Gerado em ${fmtDate(new Date().toISOString())} pelo app Checklist Brambila.</div>
+    </body></html>`);
+  win.document.close();
+  return win;
+}
+async function waitImages(win) {
+  const imgs = [...win.document.images];
+  await Promise.race([
+    Promise.all(imgs.map((img) => img.complete ? null : new Promise((res) => {
+      img.onload = res; img.onerror = res;
+    }))),
+    new Promise((res) => setTimeout(res, 8000)),
+  ]);
+}
+async function exportChecklistPdf(id) {
+  const c = S.checklists.find((x) => x.id === id);
+  if (!c) return;
+  // Abre a janela já no clique (evita bloqueio de pop-up) e preenche depois.
+  const win = printWindow(`Relatório ${vehiclePlate(c.vehicle_id)} — ${TIPO_LABEL[c.type]}`, "<p>Carregando relatório…</p>");
+  if (!win) return;
+  try {
+    const answers = await DB.getAnswers(id);
+    const withUrl = await Promise.all(answers.map(async (a) => ({
+      a, url: a.photo_path ? await DB.photoUrl(a.photo_path) : null,
+    })));
+    const fotos = withUrl.filter((x) => x.url);
+    const divs = c.analysis?.divergencias || [];
+    const body = `
+      <div class="meta">
+        <div><div class="l">Placa</div><div class="v">${esc(vehiclePlate(c.vehicle_id))}</div></div>
+        <div><div class="l">Motorista</div><div class="v">${esc(driverName(c.driver_id))}</div></div>
+        <div><div class="l">Tipo</div><div class="v">${TIPO_LABEL[c.type]}</div></div>
+        <div><div class="l">Data e hora</div><div class="v">${fmtDate(c.created_at)}</div></div>
+        <div><div class="l">Km</div><div class="v">${c.km != null ? esc(c.km) : "—"}</div></div>
+        <div><div class="l">Combustível</div><div class="v">${esc(c.fuel_level || "—")}</div></div>
+      </div>
+      <p><span class="badge b-${c.alert_level || "tipo"}">${{ critico: "CRÍTICO", atencao: "ATENÇÃO", ok: "OK" }[c.alert_level] || "—"}</span>
+      ${c.analysis?.resumo ? esc(c.analysis.resumo) : ""}</p>
+      ${divs.length ? `<h2>Divergências em relação ao checklist anterior</h2>
+        <ul class="divs">${divs.map((d) => `<li><span class="badge b-${d.nivel}">${{ critico: "CRÍTICO", atencao: "ATENÇÃO", ok: "OK" }[d.nivel]}</span>
+          <strong>${esc(d.item)}</strong> — ${esc(d.descricao)}</li>`).join("")}</ul>` : ""}
+      ${c.analysis?.recomendacoes?.length ? `<p><strong>Recomendação:</strong> ${esc(c.analysis.recomendacoes.join(" "))}</p>` : ""}
+      ${c.notes ? `<p><strong>Obs. do motorista:</strong> ${esc(c.notes)}</p>` : ""}
+      <h2>Itens conferidos</h2>
+      <table><thead><tr><th>#</th><th>Item</th><th>Resposta</th><th>Observação</th></tr></thead>
+      <tbody>${withUrl.map(({ a }) => `<tr>
+        <td>${a.sort_order || ""}</td>
+        <td><strong>${esc(a.item_name)}</strong>${a.critical ? ' <span class="badge b-critico">CRÍTICO</span>' : ""}</td>
+        <td>${esc(answerValueText(a))}</td>
+        <td>${esc(a.note || "")}</td></tr>`).join("")}</tbody></table>
+      ${fotos.length ? `<h2>Fotos do relatório (${fotos.length})</h2>
+        <div class="gallery">${fotos.map(({ a, url }) => `<figure>
+          <img src="${esc(url)}" alt="Foto: ${esc(a.item_name)}">
+          <figcaption>${a.sort_order ? `${a.sort_order}. ` : ""}${esc(a.item_name)}</figcaption></figure>`).join("")}</div>` : ""}
+    `;
+    win.document.body.innerHTML = win.document.body.innerHTML.replace("<p>Carregando relatório…</p>", body);
+    await waitImages(win);
+    win.focus(); win.print();
+  } catch (e) {
+    win.document.body.innerHTML += `<p>Erro ao gerar o relatório: ${esc(e.message || e)}</p>`;
+  }
+}
+async function exportListPdf(list, title) {
+  const win = printWindow(title, "<p>Carregando…</p>");
+  if (!win) return;
+  const body = `
+    <p>${list.length} relatório(s).</p>
+    <table><thead><tr><th>Data</th><th>Placa</th><th>Motorista</th><th>Tipo</th><th>Km</th><th>Alerta</th><th>Resumo</th></tr></thead>
+    <tbody>${list.map((c) => `<tr>
+      <td>${fmtDate(c.created_at)}</td><td><strong>${esc(vehiclePlate(c.vehicle_id))}</strong></td>
+      <td>${esc(driverName(c.driver_id))}</td><td>${TIPO_LABEL[c.type]}</td>
+      <td>${c.km != null ? esc(c.km) : "—"}</td>
+      <td><span class="badge b-${c.alert_level || "tipo"}">${{ critico: "CRÍTICO", atencao: "ATENÇÃO", ok: "OK" }[c.alert_level] || "—"}</span></td>
+      <td>${esc(c.analysis?.resumo || "")}</td></tr>`).join("")}</tbody></table>`;
+  win.document.body.innerHTML = win.document.body.innerHTML.replace("<p>Carregando…</p>", body);
+  await waitImages(win);
+  win.focus(); win.print();
+}
+
 
 /* ---------------- Motorista: checklist ---------------- */
 // Um item está "com problema" conforme o tipo (dispara nota/foto obrigatória).
@@ -1365,7 +1736,7 @@ function viewMeuHistorico() {
     </div>
     ${meus.map(checklistCard).join("") || '<div class="card muted">Você ainda não enviou nenhum checklist.</div>'}
   `);
-  bindAnswerDetails();
+  bindChecklistCards();
 }
 
 /* ---------------- Início ---------------- */
