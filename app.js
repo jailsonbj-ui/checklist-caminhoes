@@ -1476,6 +1476,141 @@ function mostrarCampoFoto(item, ans) {
   return true; // opcional, obrigatoria e só-foto: campo sempre visível
 }
 
+/* ---------------- v7: modo guiado (item por item) ----------------
+   Helpers puros de validação/resumo + rascunho local (localStorage)
+   com fotos em IndexedDB, para não perder o checklist se fechar o app. */
+// Valida UM item para avançar no modo guiado. Retorna mensagem ou null.
+function validateStep(item, ans) {
+  ans = ans || {};
+  if (item.response_type === "numero") {
+    if (ans.value === "" || ans.value == null || isNaN(Number(ans.value)))
+      return `Informe a quantidade de "${item.name}" para avançar.`;
+    if (Number(ans.value) < 0) return `Quantidade inválida em "${item.name}".`;
+  } else if (item.response_type === "data") {
+    if (!ans.value) return `Informe a data de validade de "${item.name}" para avançar.`;
+  } else if (item.response_type === "foto") {
+    if (!ans.photoFile) return `Tire a foto de "${item.name}" para avançar.`;
+  } else if (!ans.status) {
+    return item.response_type === "aptidao"
+      ? `Marque Apto ou Inapto em "${item.name}" para avançar.`
+      : `Escolha OK, Avaria, Faltando ou N/A em "${item.name}" para avançar.`;
+  }
+  if (fotoExigida(item, ans) && !ans.photoFile)
+    return itemComProblema(item, ans)
+      ? `Você marcou problema em "${item.name}": tire a foto do problema para avançar.`
+      : `Foto obrigatória em "${item.name}": tire a foto para avançar.`;
+  return null;
+}
+// Estado do item na revisão: pendente (falta resposta/foto), problema ou ok.
+function itemState(item, ans) {
+  if (validateStep(item, ans)) return "pendente";
+  return itemComProblema(item, ans) ? "problema" : "ok";
+}
+function answerSummary(item, ans) {
+  ans = ans || {};
+  if (item.response_type === "numero")
+    return ans.value === "" || ans.value == null ? "sem resposta"
+      : `Quantidade: ${ans.value}${item.expected_quantity != null ? ` (ideal ${item.expected_quantity})` : ""}`;
+  if (item.response_type === "data") return ans.value ? `Validade: ${fmtDateOnly(ans.value)}` : "sem resposta";
+  if (item.response_type === "foto") return ans.photoFile ? "Foto registrada" : "sem foto";
+  return ans.status ? (STATUS_LABEL[ans.status] || ans.status) : "sem resposta";
+}
+const guidedClampStep = (step, total) => Math.max(0, Math.min(step, Math.max(0, total - 1)));
+// Instrução curta exibida no topo do item guiado.
+function guidedInstruction(item) {
+  if (item.response_type === "foto") return "Tire a foto deste item para continuar.";
+  if (item.response_type === "numero")
+    return item.expected_quantity != null
+      ? `Conte e informe a quantidade. O ideal é ${item.expected_quantity}.`
+      : "Conte e informe a quantidade.";
+  if (item.response_type === "data") return "Informe a data de validade impressa no item.";
+  if (item.response_type === "aptidao") return "Este item está apto ou inapto para rodar?";
+  return "Confira o item no caminhão e marque como ele está.";
+}
+
+/* Rascunho: respostas/posição no localStorage; fotos (Blob) no IndexedDB. */
+const draftKeyFor = (assignmentId, type) => `checklist-draft:${assignmentId}:${type}`;
+function serializeDraft(form) {
+  const answers = {};
+  for (const [id, a] of Object.entries(form.answers || {})) {
+    const { photoFile, photoUrl, ...rest } = a || {};
+    answers[id] = { ...rest, hasPhoto: !!photoFile };
+  }
+  return { type: form.type, km: form.km, fuel: form.fuel, notes: form.notes,
+    mode: form.mode, stage: form.stage, step: form.step, answers,
+    savedAt: new Date().toISOString() };
+}
+function saveDraft(form) {
+  if (!form?.assignmentId || !form.started) return;
+  try { localStorage.setItem(draftKeyFor(form.assignmentId, form.type), JSON.stringify(serializeDraft(form))); }
+  catch { /* armazenamento cheio: segue sem rascunho */ }
+}
+function loadDraft(assignmentId, type) {
+  try {
+    const d = JSON.parse(localStorage.getItem(draftKeyFor(assignmentId, type)));
+    if (!d || !d.answers) return null;
+    const temConteudo = Object.keys(d.answers).length > 0 || (d.step || 0) > 0;
+    return temConteudo ? d : null;
+  } catch { return null; }
+}
+function clearDraft(assignmentId, type) {
+  try { localStorage.removeItem(draftKeyFor(assignmentId, type)); } catch { /* ok */ }
+  idbDeletePrefix(draftKeyFor(assignmentId, type) + ":").catch(() => {});
+}
+/* IndexedDB mínimo para as fotos do rascunho (não estoura o localStorage). */
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error("sem IndexedDB"));
+    const req = indexedDB.open("checklist-brambila", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("draft-photos");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbPut(key, blob) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("draft-photos", "readwrite");
+    tx.objectStore("draft-photos").put(blob, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function idbGet(key) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction("draft-photos").objectStore("draft-photos").get(key);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbDelete(key) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("draft-photos", "readwrite");
+    tx.objectStore("draft-photos").delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function idbDeletePrefix(prefix) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const store = db.transaction("draft-photos", "readwrite").objectStore("draft-photos");
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (!cur) return resolve();
+      if (String(cur.key).startsWith(prefix)) cur.delete();
+      cur.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+const modePref = () => { try { return localStorage.getItem("checklist-mode-pref") === "lista" ? "lista" : "guiado"; } catch { return "guiado"; } };
+const saveModePref = (m) => { try { localStorage.setItem("checklist-mode-pref", m); } catch { /* ok */ } };
+
+
 function viewChecklist() {
   const assignment = activeAssignmentForDriver(S.profile.driver_id);
   if (!assignment) {
@@ -1484,36 +1619,104 @@ function viewChecklist() {
     return;
   }
   const vehicle = S.vehicles.find((v) => v.id === assignment.vehicle_id);
-  if (!S.form) {
-    S.form = { type: "rotina", answers: {}, km: "", fuel: "", notes: "" };
+  if (!S.form || S.form.assignmentId !== assignment.id) {
     const ultimo = S.checklists.find((c) => c.assignment_id === assignment.id);
-    if (!ultimo) S.form.type = "entrada";
+    S.form = { assignmentId: assignment.id, type: ultimo ? "rotina" : "entrada",
+      answers: {}, km: "", fuel: "", notes: "", mode: modePref(),
+      stage: "inicio", step: 0, started: false, fromReview: false,
+      stepError: null, startError: null, draftOffer: null, photosToRedo: 0 };
+    S.form.draftOffer = loadDraft(assignment.id, S.form.type);
   }
   const form = S.form;
   const items = S.items
     .filter((i) => i.active !== false && (i.types || []).includes(form.type))
     .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+  form.step = guidedClampStep(form.step, items.length);
   const respondidos = items.filter((i) => itemRespondido(i, form.answers[i.id])).length;
   const pct = items.length ? Math.round((respondidos / items.length) * 100) : 0;
 
-  const fotoField = (item, ans) => mostrarCampoFoto(item, ans) ? `
-    <label>Foto ${fotoExigida(item, ans) ? "(obrigatória)" : "(opcional)"}</label>
-    <input type="file" accept="image/*" capture="environment" data-photo="${item.id}">
-    ${ans.photoName ? `<div class="muted">📷 ${esc(ans.photoName)}</div>` : ""}` : "";
+  /* ----- ações compartilhadas ----- */
+  const setPhoto = (item, file) => {
+    const prev = form.answers[item.id] || {};
+    if (prev.photoUrl) URL.revokeObjectURL(prev.photoUrl);
+    form.answers[item.id] = { ...prev, photoFile: file || null,
+      photoName: file?.name || null,
+      photoUrl: file ? URL.createObjectURL(file) : null, photoMissing: false };
+    form.stepError = null;
+    const key = draftKeyFor(assignment.id, form.type) + ":" + item.id;
+    (file ? idbPut(key, file) : idbDelete(key)).catch(() => {});
+    saveDraft(form);
+  };
+  const captureHeader = () => {
+    const km = document.getElementById("c-km"), fuel = document.getElementById("c-fuel"),
+      notes = document.getElementById("c-notes");
+    if (km) form.km = km.value;
+    if (fuel) form.fuel = fuel.value;
+    if (notes) form.notes = notes.value;
+  };
+  const switchMode = (mode) => {
+    captureHeader();
+    form.mode = mode; saveModePref(mode); form.stepError = null;
+    if (mode === "lista") form.stage = "lista";
+    else { form.stage = "item"; const pend = items.findIndex((i) => validateStep(i, form.answers[i.id])); form.step = pend >= 0 ? pend : 0; }
+    saveDraft(form); render();
+  };
+  const applyDraft = async (draft) => {
+    form.type = draft.type; form.km = draft.km || ""; form.fuel = draft.fuel || "";
+    form.notes = draft.notes || ""; form.mode = draft.mode === "lista" ? "lista" : "guiado";
+    form.step = draft.step || 0; form.started = true; form.draftOffer = null;
+    form.answers = {};
+    let redo = 0;
+    for (const [id, a] of Object.entries(draft.answers || {})) {
+      const { hasPhoto, ...rest } = a;
+      form.answers[id] = { ...rest };
+      if (hasPhoto) {
+        try {
+          const blob = await idbGet(draftKeyFor(assignment.id, form.type) + ":" + id);
+          if (blob) {
+            const file = new File([blob], rest.photoName || "foto.jpg", { type: blob.type || "image/jpeg" });
+            form.answers[id].photoFile = file;
+            form.answers[id].photoUrl = URL.createObjectURL(file);
+          } else { form.answers[id].photoMissing = true; redo++; }
+        } catch { form.answers[id].photoMissing = true; redo++; }
+      }
+    }
+    form.photosToRedo = redo;
+    form.stage = form.mode === "lista" ? "lista" : (draft.stage === "revisao" ? "revisao" : "item");
+    saveDraft(form); render();
+  };
+
+  /* ----- campos de um item (usados no guiado e na lista) ----- */
+  const fotoField = (item, ans, grande) => mostrarCampoFoto(item, ans) ? `
+    <div class="photo-box">
+      <label>Foto ${fotoExigida(item, ans) ? "(obrigatória)" : "(opcional)"}</label>
+      ${ans.photoUrl ? `<img class="photo-preview ${grande ? "photo-preview-big" : ""}" src="${ans.photoUrl}" alt="Foto de ${esc(item.name)}">` : ""}
+      ${ans.photoMissing && !ans.photoFile ? `<div class="warn-text">⚠️ A foto deste item não foi recuperada do rascunho — tire de novo.</div>` : ""}
+      <label class="btn ${grande ? "btn-camera" : "btn-secondary"} camera-label" for="photo-${item.id}">
+        📷 ${ans.photoFile ? "Refazer / trocar foto" : "Tirar foto"}</label>
+      <input class="photo-input" type="file" accept="image/*" capture="environment"
+        id="photo-${item.id}" data-photo="${item.id}">
+      ${ans.photoFile && !fotoExigida(item, ans)
+        ? `<button type="button" class="btn-secondary btn-small" data-remove-photo="${item.id}">Remover foto</button>` : ""}
+    </div>` : "";
   const notaField = (item, ans, placeholder) => `
     <label>Observação ${itemComProblema(item, ans) ? "(descreva o problema)" : "(opcional)"}</label>
     <input data-note="${item.id}" value="${esc(ans.note || "")}" placeholder="${placeholder}">`;
 
-  const itemBody = (item, ans) => {
+  const itemBody = (item, ans, grande) => {
     if (item.response_type === "numero") {
       const abaixo = itemComProblema(item, ans);
       return `
         <label>Quantidade${item.expected_quantity != null ? ` (ideal: ${item.expected_quantity})` : ""}</label>
-        <input class="big-input" type="number" min="0" step="any" inputmode="decimal"
-          data-value="${item.id}" value="${esc(ans.value ?? "")}" placeholder="Digite a quantidade">
+        <div class="qty-row">
+          ${grande ? `<button type="button" class="qty-btn" data-qty="-1" data-item="${item.id}" aria-label="Diminuir">−</button>` : ""}
+          <input class="big-input" type="number" min="0" step="any" inputmode="decimal"
+            data-value="${item.id}" value="${esc(ans.value ?? "")}" placeholder="Digite a quantidade">
+          ${grande ? `<button type="button" class="qty-btn" data-qty="1" data-item="${item.id}" aria-label="Aumentar">+</button>` : ""}
+        </div>
         ${abaixo ? `<div class="warn-text">⚠️ Abaixo do ideal (${item.expected_quantity}). Faltam ${item.expected_quantity - Number(ans.value)}.</div>` : ""}
         ${notaField(item, ans, "ex.: 2 cintas emprestadas para outro caminhão")}
-        ${fotoField(item, ans)}`;
+        ${fotoField(item, ans, grande)}`;
     }
     if (item.response_type === "data") {
       const vencendo = itemComProblema(item, ans);
@@ -1522,38 +1725,95 @@ function viewChecklist() {
         <input class="big-input" type="date" data-value="${item.id}" value="${esc(ans.value || "")}">
         ${vencendo ? `<div class="warn-text">⚠️ Vencida ou vencendo em até ${item.expiry_alert_days ?? 30} dias. O ADM será avisado.</div>` : ""}
         ${notaField(item, ans, "ex.: validade impressa no lacre")}
-        ${fotoField(item, ans)}`;
+        ${fotoField(item, ans, grande)}`;
     }
     if (item.response_type === "aptidao") {
       return `
-        <div class="status-group" style="grid-template-columns:1fr 1fr">
+        <div class="status-group guided-status" style="grid-template-columns:1fr 1fr">
           <button data-item="${item.id}" data-status="apto" class="big-btn ${ans.status === "apto" ? "sel-ok" : ""}">✅ Apto</button>
           <button data-item="${item.id}" data-status="inapto" class="big-btn ${ans.status === "inapto" ? "sel-faltando" : ""}">⛔ Inapto</button>
         </div>
         ${ans.status === "inapto" ? notaField(item, ans, "ex.: pneu careca, freio baixo…") : ""}
-        ${fotoField(item, ans)}`;
+        ${fotoField(item, ans, grande)}`;
     }
     if (item.response_type === "foto") {
       return `
-        <p class="muted" style="margin:.4rem 0 0">Tire uma foto deste item. Sem foto, o checklist não envia.</p>
-        ${fotoField(item, ans)}
+        ${fotoField(item, ans, grande)}
         ${notaField(item, ans, "Observação (opcional)")}`;
     }
-    // confirmacao
     const problema = itemComProblema(item, ans);
     return `
-      <div class="status-group">
+      <div class="status-group ${grande ? "guided-status" : ""}">
         ${["ok", "avaria", "faltando", "na"].map((k) =>
           `<button data-item="${item.id}" data-status="${k}" class="${ans.status === k ? "sel-" + k : ""}">${STATUS_LABEL[k]}</button>`).join("")}
       </div>
       ${problema ? notaField(item, ans, "ex.: faltando, quebrado, vencido…") : ""}
-      ${fotoField(item, ans)}`;
+      ${fotoField(item, ans, grande)}`;
   };
 
-  shell(`
+  const bindItemControls = (onPhoto) => {
+    $app.querySelectorAll("[data-status]").forEach((b) => b.onclick = () => {
+      captureHeader();
+      form.answers[b.dataset.item] = { ...(form.answers[b.dataset.item] || {}), status: b.dataset.status };
+      form.stepError = null; saveDraft(form); render();
+    });
+    $app.querySelectorAll("[data-value]").forEach((inp) => {
+      inp.oninput = () => {
+        form.answers[inp.dataset.value] = { ...(form.answers[inp.dataset.value] || {}), value: inp.value };
+        form.stepError = null; saveDraft(form);
+      };
+      inp.onchange = () => { captureHeader(); render(); };
+    });
+    $app.querySelectorAll("[data-qty]").forEach((b) => b.onclick = () => {
+      const id = b.dataset.item, atual = Number(form.answers[id]?.value) || 0;
+      const novo = Math.max(0, atual + Number(b.dataset.qty));
+      form.answers[id] = { ...(form.answers[id] || {}), value: String(novo) };
+      form.stepError = null; saveDraft(form); render();
+    });
+    $app.querySelectorAll("[data-note]").forEach((inp) => inp.oninput = () => {
+      form.answers[inp.dataset.note] = { ...(form.answers[inp.dataset.note] || {}), note: inp.value };
+      saveDraft(form);
+    });
+    $app.querySelectorAll("[data-photo]").forEach((inp) => inp.onchange = () => {
+      captureHeader();
+      const item = items.find((i) => i.id === inp.dataset.photo);
+      const file = inp.files[0];
+      if (item && file) setPhoto(item, file);
+      render();
+      if (onPhoto && item && file) onPhoto(item);
+    });
+    $app.querySelectorAll("[data-remove-photo]").forEach((b) => b.onclick = () => {
+      const item = items.find((i) => i.id === b.dataset.removePhoto);
+      if (item) setPhoto(item, null);
+      render();
+    });
+  };
+
+  const headerFields = () => `
+    <div class="row">
+      <div><label>Km atual</label><input id="c-km" inputmode="numeric" value="${esc(form.km)}" placeholder="ex.: 452310"></div>
+      <div><label>Combustível</label><select id="c-fuel">
+        ${["", "Cheio", "3/4", "1/2", "1/4", "Reserva"].map((o) =>
+          `<option value="${o}" ${form.fuel === o ? "selected" : ""}>${o || "Selecione"}</option>`).join("")}
+      </select></div>
+    </div>`;
+
+  /* ================= TELA INICIAL ================= */
+  if (form.stage === "inicio") {
+    const draft = form.draftOffer;
+    shell(`
     <div class="card">
       <h2>Seu caminhão: ${esc(vehicle?.plate || "")}</h2>
-      <p class="muted">${esc(vehicle?.model || "")} · embarcado desde ${fmtDate(assignment.started_at)}</p>
+      <p class="muted">${esc(S.profile.name || "")} · ${esc(vehicle?.model || "")} · embarcado desde ${fmtDate(assignment.started_at)}</p>
+      ${draft ? `<div class="draft-box">
+        <strong>📝 Rascunho encontrado</strong>
+        <p class="muted">Checklist de ${TIPO_LABEL[draft.type].toLowerCase()} começado e não enviado
+          (${Object.keys(draft.answers).length} item(ns) mexidos, salvo ${fmtDate(draft.savedAt)}).</p>
+        <div class="row">
+          <button class="btn" id="c-continue-draft">Continuar de onde parei</button>
+          <button class="btn-secondary" id="c-discard-draft">Começar do zero</button>
+        </div>
+      </div>` : ""}
       <label>Tipo de checklist</label>
       <div class="status-group" style="grid-template-columns:repeat(3,1fr)">
         ${["entrada", "rotina", "saida"].map((t) =>
@@ -1562,13 +1822,153 @@ function viewChecklist() {
       <p class="muted">${{ entrada: "Primeira vez neste veículo: registre o estado inicial completo.",
         rotina: "Conferência periódica do dia a dia.",
         saida: "Ao deixar o caminhão: será comparado com sua entrada." }[form.type]}</p>
-      <div class="row">
-        <div><label>Km atual</label><input id="c-km" inputmode="numeric" value="${esc(form.km)}" placeholder="ex.: 452310"></div>
-        <div><label>Combustível</label><select id="c-fuel">
-          ${["", "Cheio", "3/4", "1/2", "1/4", "Reserva"].map((o) =>
-            `<option value="${o}" ${form.fuel === o ? "selected" : ""}>${o || "Selecione"}</option>`).join("")}
-        </select></div>
+      ${headerFields()}
+      <label>Como quer preencher?</label>
+      <div class="status-group" style="grid-template-columns:1fr 1fr">
+        <button data-mode="guiado" class="${form.mode === "guiado" ? "sel-ok" : ""}">▶️ Guiado<br><small>um item por tela</small></button>
+        <button data-mode="lista" class="${form.mode === "lista" ? "sel-ok" : ""}">📋 Ver todos<br><small>lista completa</small></button>
       </div>
+      <p class="muted">${items.length} itens neste checklist, na ordem da volta ao redor do caminhão.</p>
+      ${form.startError ? `<div class="error">${esc(form.startError)}</div>` : ""}
+      <button class="btn btn-start" id="c-start">▶ Iniciar checklist de ${TIPO_LABEL[form.type].toLowerCase()}</button>
+    </div>`);
+    $app.querySelectorAll("[data-type]").forEach((b) => b.onclick = () => {
+      captureHeader();
+      form.type = b.dataset.type; form.answers = {}; form.step = 0; form.startError = null;
+      form.draftOffer = loadDraft(assignment.id, form.type);
+      render();
+    });
+    $app.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => {
+      captureHeader(); form.mode = b.dataset.mode; saveModePref(form.mode); render();
+    });
+    const cont = document.getElementById("c-continue-draft");
+    if (cont) cont.onclick = () => applyDraft(draft);
+    const disc = document.getElementById("c-discard-draft");
+    if (disc) disc.onclick = () => { clearDraft(assignment.id, form.type); form.draftOffer = null; render(); };
+    document.getElementById("c-start").onclick = () => {
+      captureHeader();
+      if (!form.km) { form.startError = "Informe o km atual para iniciar."; return render(); }
+      if (!items.length) { form.startError = "Nenhum item cadastrado para este tipo de checklist. Avise o ADM."; return render(); }
+      form.startError = null; form.started = true; form.fromReview = false;
+      const pend = items.findIndex((i) => validateStep(i, form.answers[i.id]));
+      form.step = pend >= 0 ? pend : 0;
+      form.stage = form.mode === "lista" ? "lista" : "item";
+      saveDraft(form); render();
+      window.scrollTo(0, 0);
+    };
+    return;
+  }
+
+  /* ================= MODO GUIADO: UM ITEM POR TELA ================= */
+  if (form.stage === "item" && items.length) {
+    const item = items[form.step];
+    const ans = form.answers[item.id] || {};
+    const ultimo = form.step === items.length - 1;
+    shell(`
+    <div class="guided-top">
+      <div class="progress-label">Item ${form.step + 1} de ${items.length} · ${esc(vehicle?.plate || "")} · ${TIPO_LABEL[form.type]}</div>
+      <div class="progress-bar"><div style="width:${Math.round(((form.step + 1) / items.length) * 100)}%"></div></div>
+      <button class="link-btn" id="c-to-list">📋 Ver todos os itens</button>
+    </div>
+    <div class="card guided-card">
+      <div class="guided-name"><span class="item-num">${form.step + 1}</span> ${esc(item.name)}${item.critical ? ' <span class="crit">CRÍTICO</span>' : ""}</div>
+      <div class="cat">${esc(item.category)}</div>
+      <p class="guided-instruction">${esc(guidedInstruction(item))}</p>
+      ${itemBody(item, ans, true)}
+      ${form.stepError ? `<div class="error">${esc(form.stepError)}</div>` : ""}
+    </div>
+    <div class="guided-nav">
+      <button class="btn-secondary" id="c-prev">⬅ Voltar</button>
+      <button class="btn" id="c-next">${form.fromReview ? "Salvar e voltar à revisão" : ultimo ? "Revisar checklist ➡" : "Avançar ➡"}</button>
+    </div>`);
+    let autoTimer = null;
+    const advance = () => {
+      captureHeader();
+      const erro = validateStep(item, form.answers[item.id]);
+      if (erro) { form.stepError = erro; saveDraft(form); render(); return; }
+      form.stepError = null;
+      if (form.fromReview) { form.fromReview = false; form.stage = "revisao"; }
+      else if (ultimo) form.stage = "revisao";
+      else form.step += 1;
+      saveDraft(form); render(); window.scrollTo(0, 0);
+    };
+    bindItemControls((fotoItem) => {
+      // Item só-foto: bateu a foto, avança sozinho (dá pra voltar).
+      if (fotoItem.response_type === "foto" && fotoItem.id === item.id && !form.fromReview) {
+        autoTimer = setTimeout(advance, 900);
+      }
+    });
+    document.getElementById("c-to-list").onclick = () => { clearTimeout(autoTimer); switchMode("lista"); };
+    document.getElementById("c-prev").onclick = () => {
+      clearTimeout(autoTimer); captureHeader(); form.stepError = null;
+      if (form.fromReview) { form.fromReview = false; form.stage = "revisao"; }
+      else if (form.step === 0) form.stage = "inicio";
+      else form.step -= 1;
+      saveDraft(form); render(); window.scrollTo(0, 0);
+    };
+    document.getElementById("c-next").onclick = () => { clearTimeout(autoTimer); advance(); };
+    return;
+  }
+
+  /* ================= REVISÃO (fim do guiado) ================= */
+  if (form.stage === "revisao") {
+    const estados = items.map((i) => itemState(i, form.answers[i.id]));
+    const pendentes = estados.filter((e) => e === "pendente").length;
+    const problemas = estados.filter((e) => e === "problema").length;
+    shell(`
+    <div class="card">
+      <h2>Revisão — ${esc(vehicle?.plate || "")} · ${TIPO_LABEL[form.type]}</h2>
+      <p class="muted">${respondidos} de ${items.length} itens respondidos
+        ${problemas ? `· ⚠️ ${problemas} com problema` : ""}
+        ${pendentes ? `· ❌ ${pendentes} pendente(s)` : "· ✅ tudo respondido"}</p>
+      ${form.photosToRedo ? `<div class="warn-text">⚠️ ${form.photosToRedo} foto(s) do rascunho precisam ser refeitas (marcadas abaixo).</div>` : ""}
+      ${headerFields()}
+      <label>Observações gerais</label>
+      <textarea id="c-notes" placeholder="Algo mais que o ADM precise saber?">${esc(form.notes)}</textarea>
+    </div>
+    <div class="card">
+      ${items.map((item, idx) => {
+        const ans = form.answers[item.id] || {};
+        const estado = estados[idx];
+        const icone = estado === "ok" ? "✅" : estado === "problema" ? "⚠️" : "❌";
+        return `<button class="review-row review-${estado}" data-review-item="${idx}">
+          <span class="review-icon">${icone}</span>
+          <span class="grow"><strong>${idx + 1}. ${esc(item.name)}</strong>${item.critical ? ' <span class="crit">CRÍTICO</span>' : ""}
+            <span class="muted block">${esc(answerSummary(item, ans))}${ans.photoFile ? " · 📷 foto" : ""}${ans.note ? " · " + esc(ans.note) : ""}</span></span>
+          <span class="folder-arrow">›</span>
+        </button>`;
+      }).join("")}
+      <p class="muted">Toque num item para voltar a ele e corrigir.</p>
+      <button class="btn btn-start" id="c-send">Enviar checklist de ${TIPO_LABEL[form.type].toLowerCase()}</button>
+      <div class="row" style="margin-top:.6rem">
+        <button class="btn-secondary" id="c-back-items">⬅ Voltar aos itens</button>
+        <button class="btn-secondary" id="c-to-list">📋 Ver todos</button>
+      </div>
+    </div>`);
+    $app.querySelectorAll("[data-review-item]").forEach((b) => b.onclick = () => {
+      captureHeader();
+      form.step = Number(b.dataset.reviewItem); form.fromReview = true;
+      form.stage = "item"; form.stepError = null; saveDraft(form); render(); window.scrollTo(0, 0);
+    });
+    document.getElementById("c-back-items").onclick = () => {
+      captureHeader(); form.stage = "item"; form.step = items.length - 1;
+      saveDraft(form); render(); window.scrollTo(0, 0);
+    };
+    document.getElementById("c-to-list").onclick = () => switchMode("lista");
+    document.getElementById("c-send").onclick = () => submitChecklist(assignment, items);
+    return;
+  }
+
+  /* ================= MODO LISTA (ver todos) ================= */
+  shell(`
+    <div class="card">
+      <h2>Seu caminhão: ${esc(vehicle?.plate || "")} · ${TIPO_LABEL[form.type]}</h2>
+      <p class="muted">${esc(vehicle?.model || "")} · embarcado desde ${fmtDate(assignment.started_at)}</p>
+      <div class="row">
+        <button class="btn-secondary" id="c-to-guided">▶️ Modo guiado (um item por tela)</button>
+        <button class="btn-secondary" id="c-to-start">Trocar tipo / km</button>
+      </div>
+      ${headerFields()}
       <div class="progress-wrap">
         <div class="progress-label" id="c-progress-label">${respondidos} de ${items.length} itens respondidos</div>
         <div class="progress-bar"><div id="c-progress-fill" style="width:${pct}%"></div></div>
@@ -1580,7 +1980,7 @@ function viewChecklist() {
         <div class="name"><span class="item-num">${idx + 1}</span> ${esc(item.name)}${item.critical ? ' <span class="crit">CRÍTICO</span>' : ""}
           <span class="muted" style="font-weight:400">· item ${idx + 1} de ${items.length}</span></div>
         <div class="cat">${esc(item.category)} · ${RESPONSE_LABEL[item.response_type].split(" (")[0]}${item.photo_mode === "obrigatoria" && item.response_type !== "foto" ? " · foto obrigatória" : item.photo_mode === "obrigatoria_problema" ? " · foto obrigatória se houver problema" : ""}</div>
-        ${itemBody(item, ans)}
+        ${itemBody(item, ans, false)}
       </div>`;
     }).join("")}
     <div class="card">
@@ -1590,11 +1990,6 @@ function viewChecklist() {
       <button class="btn" id="c-send">Enviar checklist de ${TIPO_LABEL[form.type].toLowerCase()}</button>
     </div>`);
 
-  const captureHeader = () => {
-    form.km = document.getElementById("c-km").value;
-    form.fuel = document.getElementById("c-fuel").value;
-    form.notes = document.getElementById("c-notes").value;
-  };
   const updateProgress = () => {
     const n = items.filter((i) => itemRespondido(i, form.answers[i.id])).length;
     const label = `${n} de ${items.length} itens respondidos`;
@@ -1605,41 +2000,25 @@ function viewChecklist() {
     if (l2) l2.textContent = label + ".";
     if (fill) fill.style.width = (items.length ? Math.round((n / items.length) * 100) : 0) + "%";
   };
-
-  $app.querySelectorAll("[data-type]").forEach((b) => b.onclick = () => {
-    form.type = b.dataset.type; form.answers = {}; render();
-  });
-  $app.querySelectorAll("[data-status]").forEach((b) => b.onclick = () => {
-    captureHeader();
-    form.answers[b.dataset.item] = { ...(form.answers[b.dataset.item] || {}), status: b.dataset.status };
-    render();
-  });
+  bindItemControls(null);
   $app.querySelectorAll("[data-value]").forEach((inp) => {
-    inp.oninput = () => {
-      form.answers[inp.dataset.value] = { ...(form.answers[inp.dataset.value] || {}), value: inp.value };
-      updateProgress();
-    };
-    // Ao sair do campo, re-renderiza para mostrar/ocultar aviso e foto obrigatória.
-    inp.onchange = () => { captureHeader(); render(); };
+    const orig = inp.oninput;
+    inp.oninput = () => { orig(); updateProgress(); };
   });
-  $app.querySelectorAll("[data-note]").forEach((inp) => inp.oninput = () => {
-    form.answers[inp.dataset.note] = { ...(form.answers[inp.dataset.note] || {}), note: inp.value };
-  });
-  $app.querySelectorAll("[data-photo]").forEach((inp) => inp.onchange = () => {
-    captureHeader();
-    const file = inp.files[0];
-    form.answers[inp.dataset.photo] = { ...(form.answers[inp.dataset.photo] || {}), photoFile: file, photoName: file?.name };
-    render();
-  });
+  document.getElementById("c-to-guided").onclick = () => switchMode("guiado");
+  document.getElementById("c-to-start").onclick = () => {
+    captureHeader(); form.stage = "inicio"; saveDraft(form); render(); window.scrollTo(0, 0);
+  };
   document.getElementById("c-send").onclick = () => submitChecklist(assignment, items);
 }
 
 async function submitChecklist(assignment, items) {
   const form = S.form;
   S.error = S.message = null;
-  form.km = document.getElementById("c-km").value;
-  form.fuel = document.getElementById("c-fuel").value;
-  form.notes = document.getElementById("c-notes").value;
+  // No guiado/revisão os campos existem; na dúvida, usa o que já está no form.
+  form.km = document.getElementById("c-km")?.value ?? form.km;
+  form.fuel = document.getElementById("c-fuel")?.value ?? form.fuel;
+  form.notes = document.getElementById("c-notes")?.value ?? form.notes;
   // Garante os valores digitados (número/data) mesmo sem sair do campo.
   $app.querySelectorAll("[data-value]").forEach((inp) => {
     form.answers[inp.dataset.value] = { ...(form.answers[inp.dataset.value] || {}), value: inp.value };
@@ -1647,6 +2026,7 @@ async function submitChecklist(assignment, items) {
 
   const faltam = items.filter((i) => !itemRespondido(i, form.answers[i.id]));
   if (faltam.length) {
+    if (form.mode === "guiado") form.stage = "revisao";
     S.error = `Faltam ${faltam.length} item(ns) sem resposta: ${faltam.slice(0, 3).map((i) => i.name).join("; ")}${faltam.length > 3 ? "…" : ""}`;
     return render();
   }
@@ -1710,6 +2090,7 @@ async function submitChecklist(assignment, items) {
 
     const { photoFailures } = await DB.saveChecklistWithPhotos(checklist, answers);
 
+    clearDraft(assignment.id, form.type); // enviado: rascunho não é mais necessário
     S.form = null;
     S.message = alert_level === "critico"
       ? "Checklist enviado com ALERTA CRÍTICO. O ADM foi sinalizado no painel — aguarde orientação antes de sair."

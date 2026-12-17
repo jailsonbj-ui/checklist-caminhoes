@@ -13,9 +13,11 @@ análise automática de divergências.
   ou obrigatória em problema.
 - **Motorista**: entra pelo celular com usuário e senha e cai **direto na aba
   do checklist** do caminhão embarcado para ele. Checklists de **entrada**,
-  **rotina** e **saída**, seguindo a ordem definida pelo ADM, com indicador
-  de progresso (item X de Y), km, combustível e observações. Foto
-  obrigatória, quantidade e data são validados antes do envio.
+  **rotina** e **saída**, seguindo a ordem definida pelo ADM, em **modo
+  guiado** (um item por tela, com câmera grande nos itens de foto) ou em
+  lista completa ("ver todos"), com indicador de progresso (item X de Y),
+  km, combustível e observações. Foto obrigatória, quantidade e data são
+  validados item a item e antes do envio.
 - **Análise**: cada checklist enviado é salvo e comparado com o anterior da
   mesma placa (na saída, com a entrada do mesmo embarque). Divergências são
   classificadas em **crítico / atenção / ok**, com resumo e recomendações
@@ -146,6 +148,36 @@ Para atualizar, dois passos nesta ordem:
    conteúdo do ZIP por cima (incluindo a pasta `assets`) e confirme em
    **Commit changes**. O ZIP não traz `config.js`, sua conexão com o
    Supabase fica intacta. Depois abra o app e aperte **Ctrl+F5**.
+
+## Atualizar para a v7 (modo guiado item a item)
+
+A v7 adiciona o **checklist guiado** para o motorista, sem mexer no ADM,
+nos relatórios nem no banco — **não tem migration: é só arrastar os
+arquivos** por cima no GitHub (Add file → Upload files → conteúdo da
+pasta do ZIP, incluindo `assets/` → Commit changes) e dar Ctrl+F5.
+O ZIP não traz `config.js`, a conexão fica intacta.
+
+Como funciona para o motorista:
+
+- **Tela inicial**: placa, tipo (entrada/rotina/saída), km, combustível e
+  a escolha **Guiado** (padrão, um item por tela) ou **Ver todos** (lista
+  completa, como antes). A preferência fica salva no aparelho e dá para
+  alternar no meio do preenchimento sem perder respostas.
+- **Um item por tela**: "Item X de Y", barra de progresso, nome do item
+  bem grande e controles grandes conforme o tipo (OK/avaria/faltando/N-A,
+  quantidade com ideal e botões −/+, validade, apto/inapto). **Voltar** e
+  **Avançar** fixos embaixo; avançar valida o item e avisa o que falta.
+- **Foto**: botão grande de câmera que abre direto a câmera do celular,
+  com prévia e opção de refazer/trocar. Item **só-foto** avança sozinho
+  depois de bater a foto (dá para voltar). Foto obrigatória em problema
+  só é exigida quando a resposta indica problema.
+- **Revisão final**: lista resumida com ✅/⚠️/❌ por item; tocar num item
+  volta a ele para corrigir. Botão **Enviar checklist** usa o mesmo envio,
+  análise e fotos de antes.
+- **Rascunho automático**: o progresso é salvo no aparelho (respostas e
+  posição no `localStorage`, fotos no IndexedDB). Se fechar o app no
+  meio, ao reabrir ele oferece **continuar de onde parou** ou começar do
+  zero. Ao enviar, o rascunho é apagado.
 
 ## Passo a passo de publicação (instalação nova)
 
